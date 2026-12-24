@@ -1,0 +1,54 @@
+{
+  "name": "magpie-codex-tools",
+  "version": "0.7.0",
+  "description": "Codex desktop UI enhancements (clickable usage bar & popovers, live request status, wallpaper, welcome/splash screen), per-provider Zstd compression, local Kanban, session & cache tools for Magpie.",
+  "type": "module",
+  "private": true,
+  "main": "./index.mjs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yihao0416-spec/magpie-codex-tools.git"
+  },
+  "homepage": "https://github.com/yihao0416-spec/magpie-codex-tools#readme",
+  "bugs": {
+    "url": "https://github.com/yihao0416-spec/magpie-codex-tools/issues"
+  },
+  "engines": {
+    "magpie": ">=0.1.7126",
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "magpie": {
+    "name": "Codex Tools",
+    "summary": {
+      "zh": "Codex 桌面界面增强（可点击用量浮窗、实时请求状态、壁纸与欢迎画面）、按供应商 Zstd 上传压缩、本地看板、会话与缓存管理。",
+      "en": "Codex desktop UI enhancements (clickable usage popovers, live request status, wallpaper & splash), per-provider Zstd compression, Kanban, session & cache tools."
+    },
+    "page": {
+      "title": "Codex Tools",
+      "titles": {
+        "zh": "Codex 工具",
+        "zh-TW": "Codex 工具",
+        "en": "Codex Tools"
+      },
+      "file": "page/controls.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 43177,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 43177
+    },
+    "permissions": []
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "codex"
+  ]
+}

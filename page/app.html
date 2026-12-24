@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="magpie-page-token" content="__MAGPIE_PAGE_TOKEN__">
+  <title>Codex 工具</title>
+  <link rel="stylesheet" href="app.css?v=0.7.0">
+  <script src="app.js?v=0.7.0" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand-row">
+        <h1>Codex 工具</h1>
+        <span id="status-chip" class="status-chip" role="status">正在连接…</span>
+      </div>
+      <nav class="tabs" role="tablist" aria-label="功能分区">
+        <button type="button" role="tab" id="tab-widget" aria-selected="true" aria-controls="panel-widget" data-tab="widget">界面组件</button>
+        <button type="button" role="tab" id="tab-compression" aria-selected="false" aria-controls="panel-compression" data-tab="compression">上传压缩</button>
+        <button type="button" role="tab" id="tab-enhance" aria-selected="false" aria-controls="panel-enhance" data-tab="enhance">外观与启动</button>
+        <button type="button" role="tab" id="tab-projects" aria-selected="false" aria-controls="panel-projects" data-tab="projects">项目看板</button>
+        <button type="button" role="tab" id="tab-sessions" aria-selected="false" aria-controls="panel-sessions" data-tab="sessions">会话管理</button>
+        <button type="button" role="tab" id="tab-cleanup" aria-selected="false" aria-controls="panel-cleanup" data-tab="cleanup">缓存清理</button>
+      </nav>
+    </header>
+
+    <main>
+      <p id="error" class="banner error-banner" role="alert"></p>
+
+      <!-- Tab 1: 界面组件 (全 CDP 原生 DOM) -->
+      <section id="panel-widget" role="tabpanel" aria-labelledby="tab-widget">
+        <div class="section-head">
+          <h2>底栏用量与明细浮窗</h2>
+          <span id="widget" class="meta-text"></span>
+        </div>
+        <div class="group">
+          <label class="row">
+            <span class="row-copy">
+              <strong>会话用量</strong>
+              <small>在 Codex 输入框正下方原生渲染；点击各段可弹出 Token 明细、上下文分解与会话统计</small>
+            </span>
+            <input id="usage" type="checkbox" role="switch" aria-label="会话用量" disabled>
+          </label>
+          <div id="details" class="nested" hidden>
+            <label class="row row-compact">
+              <span class="row-copy"><strong>轮次与速度</strong><small>显示轮数、步数与输出速度（点击看模型/工具耗时与 TTFT）</small></span>
+              <input id="metrics" type="checkbox" role="switch" aria-label="轮次与速度" disabled>
+            </label>
+            <label class="row row-compact">
+              <span class="row-copy"><strong>缓存命中率</strong><small>显示缓存读取占比（点击看未缓存输入 / 缓存读取 / 输出明细）</small></span>
+              <input id="cache" type="checkbox" role="switch" aria-label="缓存命中率" disabled>
+            </label>
+            <label class="row row-compact">
+              <span class="row-copy"><strong>上下文占用</strong><small>显示窗口进度环（点击看系统提示词 / 工具定义 / 对话消息三段分解）</small></span>
+              <input id="context" type="checkbox" role="switch" aria-label="上下文占用" disabled>
+            </label>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>请求状态提示</h2>
+        </div>
+        <div class="group">
+          <label class="row">
+            <span class="row-copy">
+              <strong>请求状态提示</strong>
+              <small>在输入框正上方右缘实时显示请求模型、耗时、Token 与并发数</small>
+            </span>
+            <input id="enhance-requestStatus" type="checkbox" role="switch" aria-label="请求状态提示">
+          </label>
+        </div>
+
+        <div class="section-head">
+          <h2>快捷键</h2>
+        </div>
+        <div class="group">
+          <label class="row">
+            <span class="row-copy">
+              <strong>页内热键</strong>
+              <small>在 Codex 窗口内按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>U</kbd> 快速显隐底部用量条</small>
+            </span>
+            <input id="hotkey" type="checkbox" role="switch" aria-label="页内热键" disabled>
+          </label>
+        </div>
+      </section>
+
+      <!-- Tab 2: 上传压缩 (A6) -->
+      <section id="panel-compression" role="tabpanel" aria-labelledby="tab-compression" hidden>
+        <div class="summary-bar" id="compression-summary">
+          <div class="summary-item">
+            <span class="summary-label">已开启</span>
+            <strong id="sum-enabled" class="num">0</strong>
+          </div>
+          <div class="summary-item">
+            <span class="summary-label">累计压缩请求</span>
+            <strong id="sum-requests" class="num">0</strong>
+          </div>
+          <div class="summary-item">
+            <span class="summary-label">累计节省流量</span>
+            <strong id="sum-saved" class="num">0 B</strong>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>Responses 供应商</h2>
+          <span class="meta-text">小于 1 KiB 的请求自动跳过压缩</span>
+        </div>
+        <div class="group" id="providers" aria-live="polite">
+          <div class="empty-row">正在读取供应商…</div>
+        </div>
+        <p id="transport" class="note"></p>
+      </section>
+
+      <!-- Tab 3: 外观与启动 (CDP 渲染 / 壁纸 / 启动欢迎画面 / B5) -->
+      <section id="panel-enhance" role="tabpanel" aria-labelledby="tab-enhance" hidden>
+        <div class="launch-card">
+          <div class="launch-copy">
+            <strong>连接增强版 Codex（CDP）</strong>
+            <small id="launch-meta">不修改原版 app.asar，通过本机调试端口动态渲染底部用量浮窗、请求状态、壁纸、欢迎/启动画面与主题。</small>
+          </div>
+          <div class="launch-actions">
+            <button type="button" id="launch-default" class="btn btn-primary">一键启动 Codex</button>
+            <button type="button" id="launcher-refresh" class="btn btn-ghost">刷新</button>
+          </div>
+        </div>
+        <div class="group" style="margin-top: 10px;">
+          <label class="row row-compact">
+            <span class="row-copy">
+              <strong>打开 Codex 时自动注入</strong>
+              <small>只要 Magpie 在运行，平时直接打开 Codex 就会自动接管并生效（不会打断启动前已打开的对话）</small>
+            </span>
+            <input id="enhance-autoInject" type="checkbox" role="switch" aria-label="打开 Codex 时自动注入">
+          </label>
+        </div>
+
+        <div class="section-head">
+          <h2>自定义壁纸</h2>
+          <span class="meta-text">支持 PNG / JPG / WebP / GIF / SVG（≤ 10 MB）</span>
+        </div>
+        <div class="group">
+          <label class="row">
+            <span class="row-copy"><strong>启用壁纸背景</strong><small>将背景图铺在 Codex 页面底层并适度磨砂透明</small></span>
+            <input id="enhance-wallpaperEnabled" type="checkbox" role="switch" aria-label="启用壁纸背景">
+          </label>
+          <div class="row row-asset">
+            <div class="asset-preview-wrap">
+              <img id="wallpaper-preview" class="asset-preview" alt="壁纸预览" hidden>
+              <span id="wallpaper-empty" class="meta-text">尚未选择壁纸</span>
+            </div>
+            <div class="session-actions">
+              <input id="wallpaper-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml" hidden>
+              <button type="button" id="wallpaper-pick" class="btn btn-ghost">选择图片</button>
+              <button type="button" id="wallpaper-clear" class="btn btn-ghost danger-text" hidden>清除</button>
+            </div>
+          </div>
+          <div class="row slider-row">
+            <span class="row-copy"><strong>透明度</strong><small id="wallpaper-opacity-val" class="num">26%</small></span>
+            <input id="enhance-wallpaperOpacity" type="range" class="range-input" min="5" max="85" step="1" value="26">
+          </div>
+          <div class="row slider-row">
+            <span class="row-copy"><strong>模糊度</strong><small id="wallpaper-blur-val" class="num">4 px</small></span>
+            <input id="enhance-wallpaperBlur" type="range" class="range-input" min="0" max="24" step="1" value="4">
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>启动与欢迎画面</h2>
+          <span class="meta-text">页面加载过渡动画与空会话欢迎区</span>
+        </div>
+        <div class="group">
+          <label class="row">
+            <span class="row-copy"><strong>空会话欢迎画面</strong><small>新建对话时在输入框上方展示自定义徽标与文案</small></span>
+            <input id="enhance-welcomeEnabled" type="checkbox" role="switch" aria-label="空会话欢迎画面">
+          </label>
+          <label class="row">
+            <span class="row-copy"><strong>启动过渡画面</strong><small>每次打开 Codex 页面时显示一次，点击或到期自动淡出</small></span>
+            <input id="enhance-splashEnabled" type="checkbox" role="switch" aria-label="启动过渡画面">
+          </label>
+          <div class="row row-asset">
+            <div class="asset-preview-wrap">
+              <img id="splash-preview" class="asset-preview" alt="画面预览" hidden>
+              <span id="splash-empty" class="meta-text">尚未选择画面图片</span>
+            </div>
+            <div class="session-actions">
+              <input id="splash-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml" hidden>
+              <button type="button" id="splash-pick" class="btn btn-ghost">选择图片</button>
+              <button type="button" id="splash-clear" class="btn btn-ghost danger-text" hidden>清除</button>
+            </div>
+          </div>
+          <div class="row row-effort">
+            <span class="row-copy"><strong>标题</strong><small>留空不显示</small></span>
+            <input id="enhance-welcomeTitle" type="text" class="text-input" placeholder="例如：Welcome back" maxlength="80">
+          </div>
+          <div class="row row-effort">
+            <span class="row-copy"><strong>副标题</strong><small>留空不显示</small></span>
+            <input id="enhance-welcomeSubtitle" type="text" class="text-input" placeholder="例如：准备开始今天的工作" maxlength="160">
+          </div>
+          <div class="row slider-row">
+            <span class="row-copy"><strong>启动画面停留时长</strong><small id="splash-duration-val" class="num">1.2 s</small></span>
+            <input id="enhance-splashDurationMs" type="range" class="range-input" min="400" max="4000" step="100" value="1200">
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>主题与样式（B4）</h2>
+          <span class="meta-text">保存后自动热更新至已连接窗口</span>
+        </div>
+        <div class="group">
+          <div class="row row-effort">
+            <span class="row-copy">
+              <strong>主题预设</strong>
+              <small>即时切换注入窗口的配色方案</small>
+            </span>
+            <select id="enhance-theme" class="select-input" aria-label="主题预设">
+              <option value="default">跟随官方</option>
+              <option value="oled">OLED 纯黑</option>
+              <option value="warm">暖灰深色</option>
+              <option value="soft-light">柔白浅色</option>
+              <option value="high-contrast">高对比度</option>
+            </select>
+          </div>
+          <div class="row row-effort">
+            <span class="row-copy">
+              <strong>强调色</strong>
+              <small>留空保持默认</small>
+            </span>
+            <input id="enhance-accent" type="text" class="text-input accent-input" placeholder="#495dc3" maxlength="7" aria-label="强调色">
+          </div>
+          <div class="row row-stack">
+            <span class="row-copy"><strong>自定义 CSS</strong><small>直接注入到 Codex 页面样式表</small></span>
+            <textarea id="enhance-css" class="textarea-input mono" rows="3" placeholder="/* 可选覆盖样式 */"></textarea>
+            <div class="row-end">
+              <button type="button" id="enhance-save" class="btn btn-primary">保存外观设置</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>多开实例（B5）</h2>
+          <span class="meta-text">独立配置与窗口隔离</span>
+        </div>
+        <div class="group" id="instances-list">
+          <div class="empty-row">正在读取实例状态…</div>
+        </div>
+        <form id="instance-form" class="inline-form">
+          <input id="inst-name" type="text" placeholder="新实例名称（如 工作/测试）" maxlength="48" required>
+          <input id="inst-model" type="text" placeholder="默认模型（可选）" maxlength="120">
+          <button type="submit" class="btn btn-ghost">新建实例</button>
+        </form>
+      </section>
+
+      <!-- Tab 4: 项目看板 (B7) -->
+      <section id="panel-projects" role="tabpanel" aria-labelledby="tab-projects" hidden>
+        <div class="toolbar">
+          <select id="project-select" class="select-input project-picker" aria-label="选择项目"></select>
+          <button type="button" id="project-open" class="btn btn-ghost">打开目录</button>
+          <button type="button" id="project-refresh" class="btn btn-ghost">刷新</button>
+        </div>
+
+        <form id="task-form" class="inline-form">
+          <input id="task-title" type="text" placeholder="新建任务标题…" maxlength="140" required>
+          <select id="task-priority" class="select-input">
+            <option value="normal">普通</option>
+            <option value="high">高优</option>
+            <option value="low">低优</option>
+          </select>
+          <button type="submit" class="btn btn-primary">添加任务</button>
+        </form>
+
+        <div class="kanban-grid" id="kanban-grid">
+          <div class="kanban-col">
+            <h3>待办 <span id="kb-count-todo" class="num">0</span></h3>
+            <div id="kb-col-todo" class="kanban-cards"></div>
+          </div>
+          <div class="kanban-col">
+            <h3>进行中 <span id="kb-count-doing" class="num">0</span></h3>
+            <div id="kb-col-doing" class="kanban-cards"></div>
+          </div>
+          <div class="kanban-col">
+            <h3>已完成 <span id="kb-count-done" class="num">0</span></h3>
+            <div id="kb-col-done" class="kanban-cards"></div>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>项目备注与关联会话</h2>
+        </div>
+        <div class="group">
+          <div class="row row-stack">
+            <textarea id="project-notes" class="textarea-input" rows="2" placeholder="记录本项目常用的上下文说明、运行命令或注意点…"></textarea>
+            <div class="row-end">
+              <button type="button" id="project-notes-save" class="btn btn-ghost">保存备注</button>
+            </div>
+          </div>
+          <div id="project-sessions"></div>
+        </div>
+      </section>
+
+      <!-- Tab 5: 会话管理 (A4) -->
+      <section id="panel-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
+        <p id="sessions-hint" class="banner hint-banner" hidden>Codex 正在运行。删除后若侧栏未刷新，重启 Codex 或重新载入页面即可同步。</p>
+        <div class="toolbar">
+          <input id="session-search" class="search-input" type="search" placeholder="搜索标题、项目或模型…" aria-label="搜索会话">
+          <div class="filter-pills" role="group" aria-label="会话筛选">
+            <button type="button" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" data-filter="active" aria-pressed="false">活跃</button>
+            <button type="button" data-filter="archived" aria-pressed="false">已归档</button>
+            <button type="button" data-filter="trash" aria-pressed="false">回收站 <span id="trash-count" class="num">0</span></button>
+          </div>
+          <button type="button" id="sessions-refresh" class="btn btn-ghost">刷新</button>
+        </div>
+
+        <div id="sessions-bulk" class="bulk-bar" hidden>
+          <span id="sessions-selected-text">已选择 0 项</span>
+          <div class="bulk-actions">
+            <button type="button" id="sessions-select-all" class="btn btn-ghost">全选当前</button>
+            <button type="button" id="sessions-bulk-action" class="btn btn-danger">删除选中</button>
+            <button type="button" id="sessions-purge-all" class="btn btn-ghost danger-text" hidden>清空回收站</button>
+          </div>
+        </div>
+
+        <div class="group" id="sessions-list" aria-live="polite">
+          <div class="empty-row">切换到此页时读取会话列表…</div>
+        </div>
+      </section>
+
+      <!-- Tab 6: 缓存清理 (A7) -->
+      <section id="panel-cleanup" role="tabpanel" aria-labelledby="tab-cleanup" hidden>
+        <p id="cleanup-hint" class="banner hint-banner" hidden>Codex 正在运行。运行时日志库等被占用的文件会自动跳过。</p>
+        <div class="cleanup-header">
+          <div>
+            <span class="summary-label">已勾选可释放</span>
+            <strong id="cleanup-total" class="big-num num">0 B</strong>
+          </div>
+          <div class="cleanup-actions">
+            <button type="button" id="cleanup-scan" class="btn btn-ghost">重新扫描</button>
+            <button type="button" id="cleanup-run" class="btn btn-primary" disabled>清理勾选项</button>
+          </div>
+        </div>
+
+        <div class="group" id="cleanup-list" aria-live="polite">
+          <div class="empty-row">切换到此页时扫描缓存目录…</div>
+        </div>
+        <p id="cleanup-result" class="note"></p>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" hidden role="status">
+    <span id="toast-text"></span>
+    <button type="button" id="toast-action" class="btn-link" hidden></button>
+  </div>
+</body>
+</html>

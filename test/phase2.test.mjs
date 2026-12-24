@@ -1,0 +1,461 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { extractModelFromBody, mergeLiveActivity, parseSseChunk, parseTailActivity, readActiveCodexActivity } from '../magpie/activity.mjs';
+import { clearAsset, getAssetFlags, readAssetDataUrl, saveAsset } from '../magpie/assets.mjs';
+import { createSessionStatsReader, parseSessionJsonl } from '../magpie/session-stats.mjs';
+import { addTask, deleteTask, listProjects, updateTask, upsertProject } from '../magpie/projects.mjs';
+import { createLauncher } from '../magpie/launcher.mjs';
+import { getRuntimeSource } from '../magpie/cdp-client.mjs';
+import { createControls } from '../magpie/controls.mjs';
+import { settingsPathFor } from '../magpie/config.mjs';
+import { createPageServiceHandler } from '../magpie/page-service.mjs';
+
+function makeDb(codexHome, rows) {
+  const db = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'));
+  db.exec(`CREATE TABLE threads (
+    id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+    cwd TEXT, title TEXT, name TEXT, model TEXT, tokens_used INTEGER, archived INTEGER, is_pinned INTEGER
+  )`);
+  const ins = db.prepare(
+    'INSERT INTO threads (id, rollout_path, created_at, updated_at, cwd, title, name, model, tokens_used, archived, is_pinned) ' +
+    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  for (const r of rows) ins.run(r.id, r.rollout_path, r.created_at, r.updated_at, r.cwd, r.title, r.name, r.model, r.tokens_used, r.archived, r.is_pinned);
+  db.close();
+}
+
+test('projects discovers Codex projects and persists Kanban CRUD', async t => {
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-proj-'));
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-store-'));
+  t.after(() => Promise.all([
+    rm(codexHome, { recursive: true, force: true }),
+    rm(dataDir, { recursive: true, force: true }),
+  ]));
+  const storePath = path.join(dataDir, 'codex-projects.json');
+  makeDb(codexHome, [
+    { id: 's1', rollout_path: '', created_at: 1, updated_at: 5000, cwd: 'E:\\workspace\\alpha', title: 'Alpha Task', name: '', model: 'gpt-5', tokens_used: 100, archived: 0, is_pinned: 0 },
+  ]);
+
+  let res = await listProjects({ codexHome, storePath });
+  assert.equal(res.projects.length, 1);
+  assert.equal(res.projects[0].name, 'alpha');
+
+  const task = await addTask({ storePath, cwd: 'E:\\workspace\\alpha', title: '修 Bug', priority: 'high' });
+  await updateTask({ storePath, cwd: 'E:\\workspace\\alpha', taskId: task.id, status: 'doing' });
+  await upsertProject({ storePath, cwd: 'E:\\workspace\\alpha', notes: 'npm test' });
+
+  res = await listProjects({ codexHome, storePath });
+  assert.equal(res.projects[0].notes, 'npm test');
+  assert.equal(res.projects[0].tasks[0].status, 'doing');
+  assert.equal(res.projects[0].tasks[0].priority, 'high');
+
+  await deleteTask({ storePath, cwd: 'E:\\workspace\\alpha', taskId: task.id });
+  res = await listProjects({ codexHome, storePath });
+  assert.equal(res.projects[0].tasks.length, 0);
+});
+
+test('launcher creates and deletes isolated B5 instances with config.toml', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-launch-'));
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-lhome-'));
+  t.after(() => Promise.all([
+    rm(dataDir, { recursive: true, force: true }),
+    rm(codexHome, { recursive: true, force: true }),
+  ]));
+  const launcher = createLauncher({
+    dataDir,
+    codexHome,
+    trashDir: path.join(dataDir, 'trash'),
+    projectsStorePath: path.join(dataDir, 'p.json'),
+    deps: {
+      findCodexExecutable: async () => null,
+      listCdpTargets: async () => [],
+      findNormalCodexMainProcess: async () => null,
+    },
+  });
+  const created = await launcher.createInstance({ name: '测试实例', model: 'gpt-5' });
+  const custom = created.instances.find(i => !i.builtin);
+  assert.ok(custom);
+  assert.equal(custom.port, 9331);
+  const instConfig = path.join(dataDir, 'codex-instances', custom.id, 'codex-home', 'config.toml');
+  assert.equal(existsSync(instConfig), true);
+  assert.match(await readFile(instConfig, 'utf8'), /wire_api = "responses"/);
+
+  const afterDel = await launcher.deleteInstance(custom.id);
+  assert.equal(afterDel.instances.filter(i => !i.builtin).length, 0);
+});
+
+test('activity helpers extract model, detect active JSONL turns, and prioritize relay in-flight', async t => {
+  assert.equal(extractModelFromBody(Buffer.from(JSON.stringify({ model: 'cccccc/gpt-6.2-sol', input: 'hi' }))), 'gpt-6.2-sol');
+  const tailLarge = Buffer.from('{"input":"' + 'x'.repeat(5000) + '","model":"codex666ai/gpt-6-luna"}');
+  assert.equal(extractModelFromBody(tailLarge), 'gpt-6-luna');
+
+  // Model past 20KB after a JSON schema property named "model":{"type":"string"}.
+  const middleLarge = Buffer.from(JSON.stringify({
+    tools: [{ type: 'function', parameters: { properties: { model: { type: 'string' } } } }],
+    instructions: 'a'.repeat(22000),
+    model: 'cccccc/gpt-6.2-sol',
+    input: 'b'.repeat(6000),
+  }));
+  assert.equal(extractModelFromBody(middleLarge), 'gpt-6.2-sol');
+
+  // SSE chunk parsing across split lines: model from response.created, delta estimate, exact usage on completed.
+  const acc = { model: '', deltaChars: 0, estOutputTokens: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0 };
+  let carry = parseSseChunk('', 'data: {"type":"response.created","response":{"model":"cccccc/gpt-6.2-sol"}}\n\ndata: {"type":"response.output_text.delta","del', acc);
+  assert.equal(acc.model, 'gpt-6.2-sol');
+  carry = parseSseChunk(carry, 'ta":"hello world testing tokens"}\n\n', acc);
+  assert.ok(acc.estOutputTokens > 0);
+  parseSseChunk(carry, 'data: {"type":"response.completed","response":{"usage":{"input_tokens":1200,"output_tokens":345,"total_tokens":1545}}}\n\n', acc);
+  assert.equal(acc.totalTokens, 1545);
+  assert.equal(acc.outputTokens, 345);
+
+  const now = Date.parse('2026-12-23T10:05:00.000Z');
+  const activeText = [
+    JSON.stringify({ timestamp: '2026-12-23T10:04:50.000Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ timestamp: '2026-12-23T10:04:51.000Z', type: 'turn_context', payload: { model: 'cccccc/gpt-6-luna' } }),
+    JSON.stringify({ timestamp: '2026-12-23T10:04:52.000Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 1000, output_tokens: 50, total_tokens: 1050 } } } }),
+  ].join('\n');
+  const parsed = parseTailActivity(activeText, '', now);
+  assert.equal(parsed.model, 'gpt-6-luna');
+  assert.equal(parsed.phase, 'requesting');
+  assert.equal(parsed.tokens, 1050);
+
+  const thinkingText = activeText + '\n' + JSON.stringify({ timestamp: '2026-12-23T10:04:55.000Z', type: 'response_item', payload: { type: 'reasoning' } });
+  assert.equal(parseTailActivity(thinkingText, '', now).phase, 'thinking');
+
+  const toolText = thinkingText + '\n' + JSON.stringify({ timestamp: '2026-12-23T10:04:56.000Z', type: 'response_item', payload: { type: 'custom_tool_call' } });
+  assert.equal(parseTailActivity(toolText, '', now).phase, 'tool');
+
+  const doneText = toolText + '\n' + JSON.stringify({ timestamp: '2026-12-23T10:04:59.000Z', type: 'event_msg', payload: { type: 'task_complete' } });
+  assert.equal(parseTailActivity(doneText, '', now), null);
+
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-act-'));
+  t.after(() => rm(codexHome, { recursive: true, force: true }));
+  const sessDir = path.join(codexHome, 'sessions');
+  await mkdir(sessDir, { recursive: true });
+  const f1 = path.join(sessDir, 'a1.jsonl');
+  const f2 = path.join(sessDir, 'a2.jsonl');
+  const f3 = path.join(sessDir, 'a3.jsonl');
+  await writeFile(f1, activeText + '\n', 'utf8');
+  await writeFile(f2, toolText + '\n', 'utf8');
+  await writeFile(f3, doneText + '\n', 'utf8');
+  const mtimeSec = now / 1000;
+  await Promise.all([utimes(f1, mtimeSec, mtimeSec), utimes(f2, mtimeSec, mtimeSec), utimes(f3, mtimeSec, mtimeSec)]);
+  makeDb(codexHome, [
+    { id: 'a1', rollout_path: f1, created_at: 1, updated_at: 300, cwd: 'E:\\w', title: 'A1', name: '', model: 'cccccc/gpt-6-luna', tokens_used: 1, archived: 0, is_pinned: 0 },
+    { id: 'a2', rollout_path: f2, created_at: 1, updated_at: 299, cwd: 'E:\\w', title: 'A2', name: '', model: 'codex666ai/gpt-6.3-astra', tokens_used: 1, archived: 0, is_pinned: 0 },
+    { id: 'a3', rollout_path: f3, created_at: 1, updated_at: 298, cwd: 'E:\\w', title: 'A3', name: '', model: 'm', tokens_used: 1, archived: 0, is_pinned: 0 },
+  ]);
+
+  const jsonlActive = await readActiveCodexActivity({ codexHome, now, maxAgeMs: 180_000 });
+  assert.equal(jsonlActive.length, 2);
+
+  const mergedJsonl = mergeLiveActivity({ relayInFlight: [], jsonlActive, now });
+  assert.equal(mergedJsonl.extra, 1);
+  assert.equal(mergedJsonl.tokens, 1050);
+  assert.ok(['正在请求', '执行工具'].includes(mergedJsonl.label));
+
+  // Relay falls back to JSONL model when relay model is empty, and exposes est/exact tokens.
+  const mergedRelay = mergeLiveActivity({
+    relayInFlight: [{ model: '', phase: 'streaming', startedAt: now - 4000, estOutputTokens: 120 }],
+    jsonlActive,
+    now,
+  });
+  assert.equal(mergedRelay.phase, 'streaming');
+  assert.equal(mergedRelay.label, '正在生成');
+  assert.equal(mergedRelay.model, 'gpt-6-luna');
+  assert.equal(mergedRelay.tokens, 120);
+  assert.equal(mergedRelay.approxTokens, true);
+  assert.equal(mergedRelay.extra, 1);
+
+  const mergedDone = mergeLiveActivity({
+    relayInFlight: [],
+    jsonlActive: [],
+    lastCompleted: { model: 'gpt-6.2-sol', startedAt: now - 8000, endedAt: now - 1000, durationSec: 7, tokens: 2048, outputTokens: 256, approxTokens: false },
+    now,
+  });
+  assert.equal(mergedDone.phase, 'done');
+  assert.equal(mergedDone.label, '已完成');
+  assert.equal(mergedDone.tokens, 2048);
+  assert.equal(mergedDone.durationSec, 7);
+});
+
+test('session-stats computes P2 tokens, P3 context split, and P4 timing metrics', async t => {
+  const lines = [
+    JSON.stringify({ timestamp: '2026-12-24T01:00:00.000Z', type: 'session_meta', payload: { id: 's1' } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:01.000Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:02.500Z', type: 'response_item', payload: { type: 'reasoning', summary: [] } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:04.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: 'ls' } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:06.500Z', type: 'response_item', payload: { type: 'custom_tool_call_output', output: 'ok' } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:08.500Z', type: 'token_usage_record', payload: { usage: { input_tokens: 10000, output_tokens: 200 } } }),
+    JSON.stringify({
+      timestamp: '2026-12-24T01:00:08.600Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 10000, cached_input_tokens: 7500, output_tokens: 200, reasoning_output_tokens: 80, total_tokens: 10200 },
+          last_token_usage: { input_tokens: 10000, output_tokens: 200, total_tokens: 10200 },
+          model_context_window: 100000,
+        },
+      },
+    }),
+  ].join('\n') + '\n';
+
+  const est = parseSessionJsonl(lines, null);
+  assert.equal(est.turns, 1);
+  assert.equal(est.steps, 1);
+  assert.equal(est.totalTokens, 10200);
+  assert.equal(est.uncachedInputTokens, 2500);
+  assert.equal(est.cachedReadTokens, 7500);
+  assert.equal(est.outputTokens, 200);
+  assert.equal(est.cacheHitPct, 75);
+  assert.equal(est.contextExact, false);
+  assert.ok(est.avgTtftSec > 1 && est.avgTtftSec < 2);
+  assert.ok(Math.abs(est.toolTimeSec - 2.5) < 0.05);
+
+  const exact = parseSessionJsonl(lines, { instructionsBytes: 200, toolsBytes: 300, inputBytes: 500 });
+  assert.equal(exact.contextExact, true);
+  assert.equal(exact.systemTokens, 2000);
+  assert.equal(exact.toolsTokens, 3000);
+  assert.equal(exact.messagesTokens, 5000);
+
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-stats-'));
+  t.after(() => rm(codexHome, { recursive: true, force: true }));
+  const sessDir = path.join(codexHome, 'sessions');
+  await mkdir(sessDir, { recursive: true });
+  const file = path.join(sessDir, 'st.jsonl');
+  await writeFile(file, lines, 'utf8');
+  makeDb(codexHome, [
+    { id: 'st1', rollout_path: file, created_at: 1, updated_at: 2, cwd: 'E:\\w', title: '这是一个非常长的会话标题用于验证省略号前缀匹配逻辑', name: '', model: 'm', tokens_used: 10200, archived: 0, is_pinned: 0 },
+  ]);
+  const reader = createSessionStatsReader({ codexHome });
+  const truncated = await reader.read('这是一个非常长的会话标题用于验证…');
+  assert.ok(truncated);
+  assert.equal(truncated.totalTokens, 10200);
+});
+
+test('assets save, cache, and clear wallpaper/splash images safely', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-assets-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pngDataUrl = 'data:image/png;base64,' + Buffer.from('fake-png-bytes').toString('base64');
+  await saveAsset(dir, 'wallpaper', pngDataUrl);
+  assert.equal((await getAssetFlags(dir)).hasWallpaper, true);
+  assert.equal((await getAssetFlags(dir)).hasSplash, false);
+  assert.equal(await readAssetDataUrl(dir, 'wallpaper'), pngDataUrl);
+  await clearAsset(dir, 'wallpaper');
+  assert.equal((await getAssetFlags(dir)).hasWallpaper, false);
+  assert.equal(await readAssetDataUrl(dir, 'wallpaper'), '');
+  await assert.rejects(() => saveAsset(dir, 'wallpaper', 'data:text/html;base64,PGh0bWw+'));
+});
+
+test('cdp-runtime.js parses cleanly with zero syntax errors', async () => {
+  const source = await getRuntimeSource();
+  assert.ok(source.includes('__codexToolsUpdate'));
+  assert.ok(source.includes('__codexToolsActivity'));
+  assert.ok(source.includes('__codexToolsStats'));
+  assert.ok(source.includes('codex-tools-status'));
+  assert.ok(source.includes('codex-tools-usage'));
+  assert.ok(source.includes('codex-tools-popover'));
+  assert.ok(source.includes('codex-tools-wallpaper'));
+  assert.ok(source.includes('codex-tools-splash'));
+  assert.ok(source.includes('codex-tools-welcome'));
+  assert.ok(source.includes('getComposerCard'));
+  assert.ok(source.includes('ComposerLayoutRoot'));
+  assert.ok(source.includes('__codexToolsTeardown'));
+  assert.ok(source.includes('window.__codexToolsTeardown()'));
+  assert.ok(!source.includes('renderKanbanDrawer'));
+  assert.ok(!source.includes('↩ 回退到此轮前'));
+  assert.ok(!source.includes('syncPromptChips'));
+  assert.ok(!source.includes('decorateSidebar'));
+  assert.doesNotThrow(() => new Function(source));
+});
+
+test('page-service authenticates and serves Phase 2 routes end-to-end', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-api-'));
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-apihome-'));
+  t.after(() => Promise.all([
+    rm(dir, { recursive: true, force: true }),
+    rm(codexHome, { recursive: true, force: true }),
+  ]));
+  await writeFile(path.join(codexHome, 'config.toml'), 'model = "gpt-5"\n', 'utf8');
+  await writeFile(path.join(dir, 'providers.json'), JSON.stringify({ providers: [] }));
+  makeDb(codexHome, [
+    { id: 't1', rollout_path: '', created_at: 1, updated_at: 2, cwd: 'E:\\work\\proj', title: 'Hello', name: '', model: 'gpt-5', tokens_used: 10, archived: 0, is_pinned: 0 },
+  ]);
+
+  const settingsFile = settingsPathFor(dir);
+  const projectsStorePath = path.join(dir, 'codex-projects.json');
+  const widget = { status: 'off', async apply() {} };
+  const controls = createControls(dir, settingsFile, undefined, widget, { codexHome });
+  const token = 'p2-token';
+  const handler = createPageServiceHandler({ controls, pageToken: token, codexHome, trashDir: path.join(dir, 'trash'), projectsStorePath });
+  const req = (p, method = 'GET', body) => handler(new Request('http://127.0.0.1' + p, {
+    method,
+    headers: { 'x-magpie-codex-tools': token, 'content-type': 'application/json' },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  }));
+
+  const enh = await (await req('/api/enhance', 'PUT', { theme: 'oled', accent: '#495dc3' })).json();
+  assert.equal(enh.enhance.theme, 'oled');
+  assert.equal(enh.enhance.accent, '#495dc3');
+  assert.deepEqual(
+    Object.keys(enh.enhance).sort(),
+    [
+      'accent',
+      'autoInject',
+      'customCss',
+      'requestStatus',
+      'splashDurationMs',
+      'splashEnabled',
+      'theme',
+      'wallpaperBlur',
+      'wallpaperEnabled',
+      'wallpaperOpacity',
+      'welcomeEnabled',
+      'welcomeSubtitle',
+      'welcomeTitle',
+    ],
+  );
+  assert.equal('kanbanDrawer' in enh.enhance, false);
+
+  const samplePng = 'data:image/png;base64,' + Buffer.from('tiny-png').toString('base64');
+  const uploaded = await (await req('/api/assets/upload', 'POST', { kind: 'wallpaper', dataUrl: samplePng })).json();
+  assert.equal(uploaded.hasWallpaper, true);
+  assert.equal(uploaded.wallpaperUrl, samplePng);
+  const fetched = await (await req('/api/assets')).json();
+  assert.equal(fetched.hasWallpaper, true);
+  const cleared = await (await req('/api/assets/clear', 'POST', { kind: 'wallpaper' })).json();
+  assert.equal(cleared.hasWallpaper, false);
+
+  assert.equal((await req('/api/codex-plugins')).status, 404);
+  assert.equal((await req('/api/rewind/turns')).status, 404);
+  assert.equal((await req('/api/rewind', 'POST', {})).status, 404);
+
+  const taskRes = await (await req('/api/projects/task', 'POST', { cwd: 'E:\\work\\proj', title: '上线检查' })).json();
+  assert.equal(taskRes.projects[0].tasks[0].title, '上线检查');
+});
+
+test('launcher auto-watcher protects pre-existing PIDs and takes over fresh launches once', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-watch-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let clock = 1_000_000;
+  let autoInject = true;
+  let pids = new Set([100]);
+  let cdpOpen = false;
+  let normalProc = { pid: 100, createdAtMs: clock - 600_000 };
+  const terminated = [];
+  const spawned = [];
+  const notified = [];
+
+  class FakeBridge {
+    constructor(url) { this.url = url; this.connected = false; }
+    async connect() { this.connected = true; }
+    async pushState() {}
+    async notify(msg) { notified.push(msg); }
+    async close() { this.connected = false; }
+  }
+
+  const launcher = createLauncher({
+    dataDir,
+    codexHome: dataDir,
+    trashDir: path.join(dataDir, 'trash'),
+    projectsStorePath: path.join(dataDir, 'p.json'),
+    getEnhance: async () => ({ autoInject }),
+    deps: {
+      now: () => clock,
+      attachTimeoutMs: 500,
+      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      listCdpTargets: async () => (cdpOpen ? [{ type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' }] : []),
+      listCodexProcessPids: async () => new Set(pids),
+      findNormalCodexMainProcess: async () => normalProc,
+      terminateProcessAndWait: async pid => { terminated.push(pid); pids.delete(pid); normalProc = null; return true; },
+      spawn: (exe, args) => {
+        spawned.push({ exe, args });
+        cdpOpen = true;
+        pids.add(300);
+        return { pid: 300, once() {}, on() {}, kill() {} };
+      },
+      CdpBridge: FakeBridge,
+    },
+  });
+
+  // Pre-existing PID 100 must NOT be killed on startup or ticks.
+  await launcher.startWatcher();
+  await launcher.tickWatcher();
+  assert.deepEqual(terminated, []);
+  assert.deepEqual(spawned, []);
+
+  // Simulate user closing Codex and launching a fresh non-CDP instance (PID 200).
+  pids = new Set([200]);
+  normalProc = { pid: 200, createdAtMs: clock - 1000 };
+  await launcher.tickWatcher();
+  assert.deepEqual(terminated, [200]);
+  assert.equal(spawned.length, 1);
+  assert.ok(spawned[0].args.some(a => a.startsWith('--user-data-dir=')));
+  assert.ok(spawned[0].args.includes('--remote-debugging-port=9229'));
+  assert.ok(spawned[0].args.includes('--remote-allow-origins=*'));
+  assert.equal(notified[0], 'Codex 工具已自动注入');
+
+  // Subsequent ticks must not loop or respawn.
+  await launcher.tickWatcher();
+  assert.equal(terminated.length, 1);
+  assert.equal(spawned.length, 1);
+  launcher.stopWatcher();
+});
+
+test('launcher respects autoInject=false and supports explicit restart takeover', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-restart-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let clock = 2_000_000;
+  let pids = new Set();
+  let cdpOpen = false;
+  let normalProc = null;
+  const terminated = [];
+  const spawned = [];
+
+  class FakeBridge {
+    constructor() { this.connected = false; }
+    async connect() { this.connected = true; }
+    async pushState() {}
+    async notify() {}
+    async close() { this.connected = false; }
+  }
+
+  const launcher = createLauncher({
+    dataDir,
+    codexHome: dataDir,
+    trashDir: path.join(dataDir, 'trash'),
+    projectsStorePath: path.join(dataDir, 'p.json'),
+    getEnhance: async () => ({ autoInject: false }),
+    deps: {
+      now: () => clock,
+      attachTimeoutMs: 500,
+      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      listCdpTargets: async () => (cdpOpen ? [{ type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' }] : []),
+      listCodexProcessPids: async () => new Set(pids),
+      findNormalCodexMainProcess: async () => normalProc,
+      terminateProcessAndWait: async pid => { terminated.push(pid); pids.delete(pid); normalProc = null; return true; },
+      spawn: (exe, args) => { spawned.push({ exe, args }); cdpOpen = true; pids.add(500); return { pid: 500, once() {}, on() {}, kill() {} }; },
+      CdpBridge: FakeBridge,
+    },
+  });
+
+  await launcher.startWatcher();
+  pids = new Set([400]);
+  normalProc = { pid: 400, createdAtMs: clock - 500 };
+  await launcher.tickWatcher();
+  assert.deepEqual(terminated, []);
+  assert.deepEqual(spawned, []);
+
+  await assert.rejects(launcher.startInstance('default', { restart: false }), /重启并注入/);
+  const res = await launcher.startInstance('default', { restart: true });
+  assert.deepEqual(terminated, [400]);
+  assert.equal(spawned.length, 1);
+  assert.equal(res.attached, true);
+  launcher.stopWatcher();
+});
