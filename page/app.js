@@ -145,6 +145,13 @@
       }
       return { text: parts.join(' · ') || '已开启 · 等待 Responses 请求', warn: false };
     }
+    if (route.enabled && route.bypassed) {
+      const sec = Math.max(1, Math.ceil((Number(route.bypassed.nextProbeAt) - Date.now()) / 1000));
+      return {
+        text: `${route.bypassed.reason || '检测到连接异常'}，已自动切回直连 · 约 ${sec}s 后尝试重新接入`,
+        warn: true,
+      };
+    }
     if (route.enabled && !route.active) return { text: '线路未接入，请重新切换', warn: true };
     if (route.attached) return { text: '待恢复原地址，请重新切换', warn: true };
     return { text: '未开启', warn: false };

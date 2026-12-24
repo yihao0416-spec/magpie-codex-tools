@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { createRelayHandler, extractContextBreakdown } from '../magpie/relay.mjs';
+import { createRelayHandler, extractContextBreakdown, relayController } from '../magpie/relay.mjs';
 import { createUpstreamFetch } from '../magpie/upstream.mjs';
 
 const responsesURL = 'https://relay.example/v1/responses';
@@ -244,4 +244,106 @@ test('extractContextBreakdown measures instructions, tools, and input bytes accu
   assert.ok(res.instructionsBytes > Buffer.byteLength('system prompt here'));
   assert.ok(res.toolsBytes > 10);
   assert.ok(res.inputBytes > 10);
+});
+
+test('relayController auto-bypasses on mid-stream error and re-attaches when probe recovers', async () => {
+  const routes = [{ id: 'codex666ai', name: 'codex666ai', base: 'https://c.example/v1', attached: false, supported: true, reason: '' }];
+  let serverFetch;
+  let stopCount = 0;
+  let probeOk = false;
+  let clock = 1_000_000;
+  const ctrl = relayController('unused', {
+    deps: {
+      now: () => clock,
+      cooldownsMs: [60_000, 120_000],
+      probeIntervalMs: 60_000,
+      read: async () => structuredClone(routes),
+      update: async (route, on) => { routes.find(r => r.id === route.id).attached = on; },
+      serve: fn => { serverFetch = fn; return { stop() { stopCount += 1; } }; },
+      probe: async () => probeOk,
+      compress: zstdCompressSync,
+      fetcher: async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: chunk1\n\n'));
+          setTimeout(() => controller.error(new Error('reset by peer')), 5);
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } }),
+    },
+  });
+
+  await ctrl.apply(['codex666ai']);
+  assert.equal(routes[0].attached, true);
+
+  const res = await serverFetch(new Request('http://127.0.0.1:43178/codex666ai/v1/responses', largeRequest));
+  await assert.rejects(() => res.text());
+  await new Promise(r => setTimeout(r, 20));
+
+  let st = await ctrl.status();
+  assert.equal(st.routes[0].enabled, true);
+  assert.equal(st.routes[0].attached, false);
+  assert.equal(st.summary.bypassedCount, 1);
+  assert.ok(st.routes[0].bypassed?.reason);
+
+  // Unhealthy probe keeps route bypassed and backs off cooldown.
+  const firstProbeAt = st.routes[0].bypassed.nextProbeAt;
+  clock += 60_000;
+  await ctrl.probeNow();
+  st = await ctrl.status();
+  assert.equal(st.routes[0].attached, false);
+  assert.ok(st.routes[0].bypassed.nextProbeAt > firstProbeAt);
+
+  // Healthy probe automatically re-attaches back to local relay.
+  probeOk = true;
+  await ctrl.probeNow();
+  st = await ctrl.status();
+  assert.equal(st.routes[0].attached, true);
+  assert.equal(st.routes[0].bypassed, null);
+  assert.equal(st.summary.bypassedCount, 0);
+
+  ctrl.drain();
+  assert.equal(stopCount, 1);
+});
+
+test('relayController bypasses after 2 consecutive connect failures and ignores client aborts', async () => {
+  const routes = [{ id: 'codex666ai', name: 'codex666ai', base: 'https://c.example/v1', attached: false, supported: true, reason: '' }];
+  let serverFetch;
+  const ctrl = relayController('unused', {
+    deps: {
+      cooldownsMs: [60_000],
+      probeIntervalMs: 60_000,
+      read: async () => structuredClone(routes),
+      update: async (route, on) => { routes.find(r => r.id === route.id).attached = on; },
+      serve: fn => { serverFetch = fn; return { stop() {} }; },
+      probe: async () => true,
+      compress: zstdCompressSync,
+      fetcher: async (_url, opts) => {
+        if (opts.signal?.aborted) throw new Error('aborted');
+        throw new Error('ECONNRESET');
+      },
+    },
+  });
+
+  await ctrl.apply(['codex666ai']);
+
+  // Client abort must NOT count toward bypass.
+  const ac = new AbortController();
+  ac.abort();
+  await serverFetch(new Request('http://127.0.0.1:43178/codex666ai/v1/responses', { ...largeRequest, signal: ac.signal }));
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal((await ctrl.status()).routes[0].attached, true);
+
+  // 1st real connect failure must NOT bypass yet.
+  const r1 = await serverFetch(new Request('http://127.0.0.1:43178/codex666ai/v1/responses', largeRequest));
+  assert.equal(r1.status, 502);
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal((await ctrl.status()).routes[0].attached, true);
+
+  // 2nd real connect failure triggers automatic direct bypass.
+  const r2 = await serverFetch(new Request('http://127.0.0.1:43178/codex666ai/v1/responses', largeRequest));
+  assert.equal(r2.status, 502);
+  await new Promise(r => setTimeout(r, 15));
+  const st = await ctrl.status();
+  assert.equal(st.routes[0].attached, false);
+  assert.ok(st.routes[0].bypassed);
+  ctrl.drain();
 });

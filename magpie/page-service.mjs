@@ -356,6 +356,8 @@ export async function startPageService(input, options = {}) {
   const start = () => {
     try {
       started = Bun.serve({ hostname: '127.0.0.1', port, idleTimeout: 150, fetch: handler });
+      process.once('SIGTERM', () => relay.drain());
+      process.once('SIGINT', () => relay.drain());
       controls.restore().catch(() => {}).finally(() => {
         ready();
         launcher.startWatcher().catch(() => {});

@@ -147,7 +147,7 @@ function stripConnection(headers) {
     'transfer-encoding', 'upgrade', 'trailer', 'te', 'content-length']) headers.delete(name);
 }
 
-function trackResponseStream(body, { onChunk, onDone }) {
+function trackResponseStream(body, { onChunk, onDone, onError }) {
   const reader = body.getReader();
   return new ReadableStream({
     async pull(controller) {
@@ -161,6 +161,7 @@ function trackResponseStream(body, { onChunk, onDone }) {
         try { onChunk?.(value); } catch {}
         controller.enqueue(value);
       } catch (err) {
+        try { onError?.(err); } catch {}
         onDone();
         controller.error(err);
       }
@@ -216,8 +217,18 @@ export function extractContextBreakdown(bytes) {
   }
 }
 
-export function createRelayHandler({ targets, enabled, report, onActivity, onBreakdown, plainRoutes = new Map(), fetcher = fetch,
-  compress = bytes => Bun.zstdCompress(bytes, { level: 3 }) }) {
+export function createRelayHandler({
+  targets,
+  enabled,
+  report,
+  onActivity,
+  onBreakdown,
+  onRouteFailure,
+  onRouteSuccess,
+  plainRoutes = new Map(),
+  fetcher = fetch,
+  compress = bytes => Bun.zstdCompress(bytes, { level: 3 }),
+}) {
   return async request => {
     const url = new URL(request.url);
     const match = /^\/([a-zA-Z0-9][a-zA-Z0-9_-]*)\/v1(\/[a-zA-Z0-9_\-/]+)$/.exec(url.pathname);
@@ -298,10 +309,18 @@ export function createRelayHandler({ targets, enabled, report, onActivity, onBre
         redirect: 'manual', decompress: false, timeout: false });
       const reply = new Headers(upstream.headers);
       stripConnection(reply);
-      if (trackActivity) {
-        onActivity('headers', { id: reqId, status: upstream.status });
+      const shouldWrapBody = trackActivity || typeof onRouteFailure === 'function' || typeof onRouteSuccess === 'function';
+      if (shouldWrapBody) {
+        if (trackActivity) onActivity('headers', { id: reqId, status: upstream.status });
         const ct = (reply.get('content-type') || '').toLowerCase();
-        const inspectChunks = ct.includes('text/event-stream') || ct.includes('application/json');
+        const inspectChunks = trackActivity && (ct.includes('text/event-stream') || ct.includes('application/json'));
+        let streamErrored = false;
+        const doneHandler = () => {
+          finish();
+          if (!streamErrored && !request.signal?.aborted && upstream.status < 500) {
+            onRouteSuccess?.(id);
+          }
+        };
         const trackedBody = upstream.body
           ? trackResponseStream(upstream.body, {
               onChunk: inspectChunks
@@ -323,15 +342,24 @@ export function createRelayHandler({ targets, enabled, report, onActivity, onBre
                     }
                   }
                 : undefined,
-              onDone: finish,
+              onError: err => {
+                streamErrored = true;
+                if (!request.signal?.aborted) {
+                  onRouteFailure?.(id, 'stream', err);
+                }
+              },
+              onDone: doneHandler,
             })
           : null;
-        if (!trackedBody) finish();
+        if (!trackedBody) doneHandler();
         return new Response(trackedBody, { headers: reply, status: upstream.status });
       }
       return new Response(upstream.body, { headers: reply, status: upstream.status });
-    } catch {
+    } catch (err) {
       finish();
+      if (!request.signal?.aborted) {
+        onRouteFailure?.(id, 'connect', err);
+      }
       return Response.json({ error: { message: 'Codex 工具无法连接上游 ' + id } }, { status: 502 });
     }
   };
@@ -343,38 +371,176 @@ function resolveLegacy(routes) {
   return routes.filter(r => LEGACY_IDS.includes(r.id) && r.supported).map(r => r.id);
 }
 
-export function relayController(directory, { onActivityChange } = {}) {
+const DEFAULT_COOLDOWNS_MS = [60_000, 120_000, 300_000];
+const CONNECT_FAILURE_WINDOW_MS = 90_000;
+const CONNECT_FAILURE_THRESHOLD = 2;
+
+async function defaultProbeUpstream(base) {
+  try {
+    const res = await fetch(base + '/models', {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(5000),
+      redirect: 'manual',
+    });
+    await res.body?.cancel?.().catch(() => {});
+    return res.status < 500;
+  } catch {
+    return false;
+  }
+}
+
+export function relayController(directory, { onActivityChange, deps = {} } = {}) {
+  const read = deps.read ?? (() => readRoutes(directory));
+  const update = deps.update ?? setEndpoint;
+  const serve = deps.serve ?? (fetchFn => Bun.serve({
+    hostname: '127.0.0.1',
+    port: relayPort,
+    idleTimeout: 0,
+    maxRequestBodySize: 128 * 1024 * 1024,
+    fetch: fetchFn,
+  }));
+  const probe = deps.probe ?? defaultProbeUpstream;
+  const now = deps.now ?? (() => Date.now());
+  const cooldownsMs = Array.isArray(deps.cooldownsMs) && deps.cooldownsMs.length
+    ? deps.cooldownsMs
+    : DEFAULT_COOLDOWNS_MS;
+  const probeIntervalMs = deps.probeIntervalMs ?? 15_000;
+  const stopDelayMs = deps.stopDelayMs ?? 30_000;
+
   let server;
   let enabledIds = new Set();
   let last = null;
   let scheduledStop;
+  let probeTimer = null;
+  let probing = false;
+  let draining = false;
+  let routeQueue = Promise.resolve();
   const targets = new Map();
   const plainRoutes = new Map();
   const lastByRoute = new Map();
   const statsByRoute = new Map();
+  const failuresByRoute = new Map();
+  const bypassedRoutes = new Map(); // id -> { reason, since, attempts, nextProbeAt, base }
   const inFlight = new Map();
   const lastCompletedBySession = new Map();
   const lastBreakdownBySession = new Map();
   let clearCompletedTimer = null;
   const DEFAULT_KEY = '__default__';
+
+  const enqueueRouteOp = fn => {
+    const p = routeQueue.then(fn, fn);
+    routeQueue = p.catch(() => {});
+    return p;
+  };
+
+  const activeSet = () => new Set([...enabledIds].filter(id => !bypassedRoutes.has(id)));
+
+  const ensureServer = () => {
+    if (server || draining) return;
+    try {
+      server = serve(handler);
+    } catch {
+      throw new Error('本地压缩端口 43178 无法启动，请检查端口占用。');
+    }
+  };
+
+  const syncProbeTimer = () => {
+    if (bypassedRoutes.size > 0 && !probeTimer && !draining) {
+      probeTimer = setInterval(() => { probeBypassedRoutes().catch(() => {}); }, probeIntervalMs);
+      probeTimer.unref?.();
+    } else if ((bypassedRoutes.size === 0 || draining) && probeTimer) {
+      clearInterval(probeTimer);
+      probeTimer = null;
+    }
+  };
+
+  const bypassRoute = (id, kind) => {
+    if (draining || !enabledIds.has(id) || bypassedRoutes.has(id)) return;
+    const t = now();
+    if (kind === 'connect') {
+      const list = (failuresByRoute.get(id) || []).filter(ts => t - ts <= CONNECT_FAILURE_WINDOW_MS);
+      list.push(t);
+      failuresByRoute.set(id, list);
+      if (list.length < CONNECT_FAILURE_THRESHOLD) return;
+    }
+    const base = targets.get(id);
+    if (!base) return;
+    const reason = kind === 'stream' ? '流式连接异常断开' : '连接上游连续失败';
+    bypassedRoutes.set(id, {
+      reason,
+      since: t,
+      attempts: 0,
+      nextProbeAt: t + cooldownsMs[0],
+      base,
+    });
+    failuresByRoute.delete(id);
+    syncProbeTimer();
+    enqueueRouteOp(async () => {
+      if (draining || !enabledIds.has(id) || !bypassedRoutes.has(id)) return;
+      await switchRoutes(read, activeSet(), update);
+    }).catch(() => {});
+  };
+
+  async function probeBypassedRoutes({ force = false } = {}) {
+    if (probing || draining || !bypassedRoutes.size) return;
+    probing = true;
+    try {
+      const entries = [...bypassedRoutes.entries()];
+      for (const [id, entry] of entries) {
+        if (!enabledIds.has(id)) {
+          bypassedRoutes.delete(id);
+          continue;
+        }
+        if (!force && now() < entry.nextProbeAt) continue;
+        const ok = await probe(entry.base).catch(() => false);
+        if (!ok) {
+          entry.attempts += 1;
+          entry.nextProbeAt = now() + cooldownsMs[Math.min(entry.attempts, cooldownsMs.length - 1)];
+          continue;
+        }
+        try {
+          await enqueueRouteOp(async () => {
+            if (draining || !enabledIds.has(id)) return;
+            ensureServer();
+            targets.set(id, entry.base);
+            const desired = activeSet();
+            desired.add(id);
+            await switchRoutes(read, desired, update);
+            bypassedRoutes.delete(id);
+            failuresByRoute.delete(id);
+          });
+        } catch {
+          entry.attempts += 1;
+          entry.nextProbeAt = now() + cooldownsMs[Math.min(entry.attempts, cooldownsMs.length - 1)];
+        }
+      }
+    } finally {
+      probing = false;
+      syncProbeTimer();
+    }
+  }
+
   const pruneCompleted = () => {
-    const cutoff = Date.now() - 6000;
+    const cutoff = now() - 6000;
     for (const [k, v] of lastCompletedBySession) {
       if (!v || v.endedAt < cutoff) lastCompletedBySession.delete(k);
     }
   };
   const pruneBreakdowns = () => {
-    const cutoff = Date.now() - 30 * 60 * 1000;
+    const cutoff = now() - 30 * 60 * 1000;
     for (const [k, v] of lastBreakdownBySession) {
       if (!v || v.time < cutoff) lastBreakdownBySession.delete(k);
     }
   };
-  const read = () => readRoutes(directory);
   const emptyStats = () => ({ requests: 0, compressed: 0, skipped: 0, originalBytes: 0, sentBytes: 0, savedBytes: 0 });
   const handler = createRelayHandler({
     targets,
     plainRoutes,
-    enabled: id => enabledIds.has(id),
+    fetcher: deps.fetcher ?? fetch,
+    compress: deps.compress ?? (bytes => Bun.zstdCompress(bytes, { level: 3 })),
+    enabled: id => enabledIds.has(id) && !bypassedRoutes.has(id),
+    onRouteFailure: (id, kind) => bypassRoute(id, kind),
+    onRouteSuccess: id => { failuresByRoute.delete(id); },
     onBreakdown: (_id, breakdown) => {
       pruneBreakdowns();
       const key = breakdown?.sessionId || DEFAULT_KEY;
@@ -461,64 +627,80 @@ export function relayController(directory, { onActivityChange } = {}) {
 
   return {
     async apply(target) {
-      const routes = await read();
-      let desired;
-      if (target === null) {
-        desired = new Set(resolveLegacy(routes));
-      } else if (typeof target === 'boolean') {
-        if (target && !routes.length) throw new Error('没有找到已配置的中转站。');
-        const supported = routes.filter(r => r.supported);
-        if (target && !supported.length) throw new Error('没有支持压缩的 Responses 供应商。');
-        desired = new Set(target ? supported.map(r => r.id) : []);
-      } else {
-        desired = new Set(target);
-      }
+      return enqueueRouteOp(async () => {
+        draining = false;
+        const routes = await read();
+        let desired;
+        if (target === null) {
+          desired = new Set(resolveLegacy(routes));
+        } else if (typeof target === 'boolean') {
+          if (target && !routes.length) throw new Error('没有找到已配置的中转站。');
+          const supported = routes.filter(r => r.supported);
+          if (target && !supported.length) throw new Error('没有支持压缩的 Responses 供应商。');
+          desired = new Set(target ? supported.map(r => r.id) : []);
+        } else {
+          desired = new Set(target);
+        }
 
-      clearTimeout(scheduledStop);
-      if (desired.size > 0) {
+        clearTimeout(scheduledStop);
+        if (desired.size > 0) {
+          for (const r of routes) {
+            if (desired.has(r.id) && r.supported) targets.set(r.id, r.base);
+          }
+          ensureServer();
+        }
+
+        // Manual apply clears bypass state for touched or disabled routes.
         for (const r of routes) {
-          if (desired.has(r.id) && r.supported) targets.set(r.id, r.base);
-        }
-        if (!server) {
-          try {
-            server = Bun.serve({ hostname: '127.0.0.1', port: relayPort, idleTimeout: 0,
-              maxRequestBodySize: 128 * 1024 * 1024, fetch: handler });
-          } catch { throw new Error('本地压缩端口 43178 无法启动，请检查端口占用。'); }
-        }
-      }
-
-      await switchRoutes(read, desired);
-
-      for (const r of routes) {
-        const wasOn = enabledIds.has(r.id);
-        const isOn = desired.has(r.id);
-        if (wasOn !== isOn) {
-          plainRoutes.delete(r.id);
-          if (!isOn) {
-            targets.delete(r.id);
-            lastByRoute.delete(r.id);
+          if (enabledIds.has(r.id) !== desired.has(r.id) || !desired.has(r.id)) {
+            bypassedRoutes.delete(r.id);
+            failuresByRoute.delete(r.id);
           }
         }
-      }
-      if (desired.size === 0) last = null;
-      enabledIds = desired;
+        const activeDesired = new Set([...desired].filter(id => !bypassedRoutes.has(id)));
+        await switchRoutes(read, activeDesired, update);
 
-      // Let already-routed requests finish while the gateway refreshes its cache.
-      if (enabledIds.size === 0 && server) {
-        scheduledStop = setTimeout(() => {
-          if (enabledIds.size === 0 && server) {
-            server.stop(false);
-            server = null;
-            targets.clear();
+        for (const r of routes) {
+          const wasOn = enabledIds.has(r.id);
+          const isOn = desired.has(r.id);
+          if (wasOn !== isOn) {
+            plainRoutes.delete(r.id);
+            if (!isOn) {
+              targets.delete(r.id);
+              lastByRoute.delete(r.id);
+            }
           }
-        }, 30000).unref();
-      }
-      return Array.from(enabledIds);
+        }
+        if (desired.size === 0) last = null;
+        enabledIds = desired;
+        syncProbeTimer();
+
+        // Let already-routed requests finish while the gateway refreshes its cache.
+        if (enabledIds.size === 0 && server) {
+          scheduledStop = setTimeout(() => {
+            if (enabledIds.size === 0 && server) {
+              server.stop(false);
+              server = null;
+              targets.clear();
+            }
+          }, stopDelayMs).unref();
+        }
+        return Array.from(enabledIds);
+      });
     },
     async status() {
-      const summary = { enabledCount: enabledIds.size, requests: 0, compressed: 0, originalBytes: 0, sentBytes: 0, savedBytes: 0 };
+      const summary = {
+        enabledCount: enabledIds.size,
+        bypassedCount: bypassedRoutes.size,
+        requests: 0,
+        compressed: 0,
+        originalBytes: 0,
+        sentBytes: 0,
+        savedBytes: 0,
+      };
       const routes = (await read()).map(({ id, name, attached, supported, reason, base }) => {
         const isEnabled = enabledIds.has(id);
+        const bypass = bypassedRoutes.get(id);
         const stats = statsByRoute.get(id) ?? emptyStats();
         summary.requests += stats.requests;
         summary.compressed += stats.compressed;
@@ -532,13 +714,30 @@ export function relayController(directory, { onActivityChange } = {}) {
           supported,
           reason,
           enabled: isEnabled,
-          plain: isEnabled && attached && plainRoutes.get(id) === base,
-          active: attached && supported && isEnabled && Boolean(server) && targets.get(id) === base,
+          bypassed: bypass ? { reason: bypass.reason, since: bypass.since, nextProbeAt: bypass.nextProbeAt } : null,
+          plain: isEnabled && !bypass && attached && plainRoutes.get(id) === base,
+          active: !bypass && attached && supported && isEnabled && Boolean(server) && targets.get(id) === base,
           last: lastByRoute.get(id) ?? null,
           stats,
         };
       });
       return { routes, last, summary, running: Boolean(server && enabledIds.size > 0) };
+    },
+    probeNow() {
+      return probeBypassedRoutes({ force: true });
+    },
+    drain() {
+      draining = true;
+      clearTimeout(scheduledStop);
+      scheduledStop = null;
+      if (probeTimer) {
+        clearInterval(probeTimer);
+        probeTimer = null;
+      }
+      if (server) {
+        try { server.stop(false); } catch {}
+        server = null;
+      }
     },
     getInFlight() {
       const cutoff = Date.now() - 600_000;
