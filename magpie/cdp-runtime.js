@@ -140,6 +140,35 @@
     return rounded || editor.closest('form') || editor.parentElement;
   }
 
+  function getComposerDock(card) {
+    if (!card || !card.parentElement) return null;
+    const cardRect = card.getBoundingClientRect();
+    if (!cardRect || cardRect.width <= 0) return null;
+    let best = null;
+    let child = card;
+    let cur = card.parentElement;
+    for (let i = 0; i < 6 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+      let display = '';
+      try { display = getComputedStyle(cur).display; } catch {}
+      if (display !== 'contents') {
+        const r = cur.getBoundingClientRect();
+        if (Math.abs(r.width - cardRect.width) <= 4) {
+          let prev = child.previousElementSibling;
+          while (prev) {
+            if (!(typeof prev.id === 'string' && prev.id.startsWith('codex-tools-'))) {
+              best = cur;
+              break;
+            }
+            prev = prev.previousElementSibling;
+          }
+        }
+      }
+      child = cur;
+      cur = cur.parentElement;
+    }
+    return best;
+  }
+
   function isDarkTheme() {
     const theme = state.enhance?.theme;
     if (theme === 'soft-light') return false;
@@ -940,6 +969,14 @@
       p.textContent = subtitle;
       hero.appendChild(p);
     }
+    const dock = getComposerDock(card);
+    if (dock) {
+      const anchor = dock.firstElementChild === hero ? hero.nextElementSibling : dock.firstElementChild;
+      if (hero.parentElement !== dock || dock.firstElementChild !== hero) {
+        dock.insertBefore(hero, anchor || null);
+      }
+      return;
+    }
     const statusBar = document.getElementById('codex-tools-status');
     const anchor = statusBar && statusBar.parentElement === card.parentElement ? statusBar : card;
     if (hero.parentElement !== card.parentElement || hero.nextElementSibling !== anchor) {
@@ -998,7 +1035,20 @@
       bar.append(dot, label, meta);
     }
     updateStatusText(bar);
-    if (bar.parentElement !== composerCard.parentElement || bar.nextElementSibling !== composerCard) {
+    const dock = getComposerDock(composerCard);
+    if (dock) {
+      const welcome = document.getElementById('codex-tools-welcome');
+      const welcomeInDock = welcome && welcome.parentElement === dock;
+      const targetAnchor = welcomeInDock ? welcome.nextElementSibling : dock.firstElementChild;
+      const alreadyPlaced = bar.parentElement === dock && (
+        welcomeInDock
+          ? bar.previousElementSibling === welcome
+          : dock.firstElementChild === bar
+      );
+      if (!alreadyPlaced) {
+        dock.insertBefore(bar, targetAnchor === bar ? bar.nextElementSibling : (targetAnchor || null));
+      }
+    } else if (bar.parentElement !== composerCard.parentElement || bar.nextElementSibling !== composerCard) {
       composerCard.parentElement.insertBefore(bar, composerCard);
     }
     if (state.activity.phase === 'done') {

@@ -1,6 +1,6 @@
 {
   "name": "magpie-codex-tools",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "description": "Codex desktop UI enhancements (clickable usage bar & popovers, live request status, wallpaper, welcome/splash screen), per-provider Zstd compression, local Kanban, session & cache tools for Magpie.",
   "type": "module",
   "main": "./index.mjs",

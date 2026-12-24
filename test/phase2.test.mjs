@@ -1203,3 +1203,211 @@ test('session-stats serializes concurrent reads and deduplicates repeated token_
     assert.equal(res.modelTimeSec, 15);
   }
 });
+
+test('cdp-runtime mounts status and welcome above composer dock queue slots and keeps usage bar below card', async () => {
+  const vm = await import('node:vm');
+  const src = await getRuntimeSource();
+  assert.ok(src.includes('function getComposerDock('));
+
+  function makeEl(tag, { id = '', className = '', display = 'block', width = 736, height = 40 } = {}) {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id,
+      className,
+      children: [],
+      parentElement: null,
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        toggle(c, on) { if (on === undefined) { if (this._set.has(c)) this._set.delete(c); else this._set.add(c); } else if (on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      _text: '',
+      _attrs: {},
+      _display: display,
+      _width: width,
+      _height: height,
+      get isConnected() { return true; },
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v ?? ''); },
+      get firstElementChild() { return this.children[0] || null; },
+      get nextElementSibling() {
+        if (!this.parentElement) return null;
+        const i = this.parentElement.children.indexOf(this);
+        return i >= 0 ? (this.parentElement.children[i + 1] || null) : null;
+      },
+      get previousElementSibling() {
+        if (!this.parentElement) return null;
+        const i = this.parentElement.children.indexOf(this);
+        return i > 0 ? this.parentElement.children[i - 1] : null;
+      },
+      get nextSibling() { return this.nextElementSibling; },
+      appendChild(child) {
+        if (child.parentElement) child.parentElement.removeChild(child);
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      },
+      append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? { nodeType: 3, textContent: n, parentElement: null, remove() {} } : n); },
+      prepend(child) { this.insertBefore(child, this.firstElementChild); },
+      insertBefore(child, ref) {
+        if (child.parentElement) child.parentElement.removeChild(child);
+        child.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        child.parentElement = null;
+        return child;
+      },
+      remove() { this.parentElement?.removeChild(this); },
+      replaceChildren(...nodes) {
+        for (const c of this.children) c.parentElement = null;
+        this.children = [];
+        this.append(...nodes);
+      },
+      setAttribute(k, v) { this._attrs[k] = String(v); },
+      getAttribute(k) { return this._attrs[k] || null; },
+      removeAttribute(k) { delete this._attrs[k]; },
+      addEventListener() {},
+      removeEventListener() {},
+      contains(node) {
+        let cur = node;
+        while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+        return false;
+      },
+      getBoundingClientRect() {
+        return { x: 0, y: 0, width: this._width, height: this._height, top: 0, left: 0, right: this._width, bottom: this._height };
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = node => {
+          for (const c of (node.children || [])) {
+            if (!c.tagName) continue;
+            if (sel === '.ct-st-label' && c.className === 'ct-st-label') out.push(c);
+            else if (sel === '.ct-st-meta' && c.className === 'ct-st-meta') out.push(c);
+            else if (sel.includes('ComposerLayoutRoot') && String(c.className).includes('ComposerLayoutRoot')) out.push(c);
+            else if (sel === 'button' && c.tagName === 'BUTTON') out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return el;
+  }
+
+  function runScenario({ withQueueSlots }) {
+    const body = makeEl('body', { width: 1200, height: 800 });
+    const head = makeEl('head');
+    const docEl = makeEl('html', { width: 1200, height: 800 });
+    docEl.append(head, body);
+
+    const dock = makeEl('div', { className: 'min-w-0', width: 736, height: 180 });
+    const queue1 = makeEl('div', { className: 'queue-slot-1', width: 736, height: 40 });
+    const queue2 = makeEl('div', { className: 'queue-slot-2', width: 736, height: 40 });
+    const composerWrap = makeEl('div', { className: 'flex flex-col', width: 736, height: 100 });
+    const contents = makeEl('div', { className: 'contents', display: 'contents', width: 0, height: 0 });
+    const rel = makeEl('div', { className: 'relative', width: 736, height: 100 });
+    const card = makeEl('div', { className: 'ComposerLayoutRoot-test', width: 736, height: 98 });
+    const stopBtn = makeEl('button', { width: 28, height: 28 });
+    stopBtn.setAttribute('aria-label', '停止');
+    card.appendChild(stopBtn);
+
+    rel.appendChild(card);
+    contents.appendChild(rel);
+    composerWrap.appendChild(contents);
+    if (withQueueSlots) dock.append(queue1, queue2, composerWrap);
+    else dock.appendChild(composerWrap);
+    body.appendChild(dock);
+
+    const findById = (node, id) => {
+      if (node.id === id) return node;
+      for (const c of (node.children || [])) {
+        if (!c.tagName) continue;
+        const hit = findById(c, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const windowObj = {
+      innerWidth: 1200,
+      innerHeight: 800,
+      matchMedia: () => ({ matches: false }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const documentObj = {
+      body,
+      head,
+      documentElement: docEl,
+      getElementById: id => findById(docEl, id),
+      querySelector: sel => docEl.querySelector(sel),
+      querySelectorAll: sel => docEl.querySelectorAll(sel),
+      createElement: tag => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: txt => ({ nodeType: 3, textContent: txt, parentElement: null, remove() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    vm.runInNewContext(src, {
+      window: windowObj,
+      document: documentObj,
+      navigator: {},
+      getComputedStyle: el => ({ display: el._display || 'block', backgroundColor: 'rgb(20, 20, 24)' }),
+      MutationObserver: class { observe() {} disconnect() {} },
+      setTimeout: () => 0,
+      clearTimeout() {},
+      setInterval: () => 0,
+      clearInterval() {},
+    });
+
+    windowObj.__codexToolsUpdate({
+      widget: { usage: true, cache: true, context: true, metrics: true, hotkey: false },
+      enhance: { requestStatus: true, topOverview: false, welcomeEnabled: true, welcomeTitle: 'Hi' },
+      activity: { phase: 'requesting', label: '正在请求', model: 'gpt-6.3-astra', startedAt: Date.now() - 5000 },
+      stats: { turns: 1, steps: 2, speed: 60, totalTokens: 1000, cacheHitPct: 50, contextPct: 10 },
+    });
+
+    const res = {
+      dockIds: dock.children.map(c => c.id || c.className),
+      relIds: rel.children.map(c => c.id || c.className),
+    };
+    windowObj.__codexToolsTeardown();
+    return res;
+  }
+
+  const withSlots = runScenario({ withQueueSlots: true });
+  assert.deepEqual(withSlots.dockIds, [
+    'codex-tools-welcome',
+    'codex-tools-status',
+    'queue-slot-1',
+    'queue-slot-2',
+    'flex flex-col',
+  ]);
+  assert.deepEqual(withSlots.relIds, [
+    'ComposerLayoutRoot-test',
+    'codex-tools-usage',
+  ]);
+
+  const withoutSlots = runScenario({ withQueueSlots: false });
+  assert.deepEqual(withoutSlots.relIds, [
+    'codex-tools-welcome',
+    'codex-tools-status',
+    'ComposerLayoutRoot-test',
+    'codex-tools-usage',
+  ]);
+});
