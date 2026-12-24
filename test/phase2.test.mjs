@@ -20,7 +20,23 @@ import { createSessionStatsReader, parseSessionJsonl } from '../magpie/session-s
 import { addTask, deleteTask, listProjects, updateTask, upsertProject } from '../magpie/projects.mjs';
 import { createLauncher } from '../magpie/launcher.mjs';
 import { aggregateCodexToday, createOverviewReader, normalizeQuotas, parseUsageCsv } from '../magpie/overview.mjs';
-import { buildExplorerLaunchScript, buildWmiLaunchScript, getRuntimeSource, quoteWinArg } from '../magpie/cdp-client.mjs';
+import {
+  assertSupportedCodexLaunchTarget,
+  buildAppxDiscoveryScript,
+  buildExplorerLaunchScript,
+  buildLaunchHelperScript,
+  buildWmiLaunchScript,
+  findCodexExecutable,
+  getRuntimeSource,
+  isMainCodexExecutable,
+  isProtectedWindowsAppsPath,
+  isSafeExecutionAlias,
+  parseAppxDiscoveryOutput,
+  quoteWinArg,
+  selectCodexExecutionAlias,
+  windowsLocalAppData,
+  windowsPowerShellPath,
+} from '../magpie/cdp-client.mjs';
 import { createControls } from '../magpie/controls.mjs';
 import { readSettings, settingsPathFor } from '../magpie/config.mjs';
 import { createPageServiceHandler } from '../magpie/page-service.mjs';
@@ -650,6 +666,165 @@ test('out-of-process launch script builders escape paths, args, and CODEX_HOME s
   assert.match(wmiScript, /EnvironmentVariables/);
   assert.match(wmiScript, /CODEX_HOME/);
   assert.match(wmiScript, /O''Brien/);
+});
+
+test('packaged Codex discovery selects the main execution alias and rejects helper aliases', () => {
+  assert.match(buildAppxDiscoveryScript(), /Get-AppxPackageManifest/);
+  assert.match(buildAppxDiscoveryScript(), /windows\.appExecutionAlias/);
+  assert.match(buildAppxDiscoveryScript(), /ExecutionAlias/);
+
+  const records = parseAppxDiscoveryOutput('\uFEFF' + JSON.stringify([
+    {
+      applicationId: 'App', appListEntry: '', appExecutable: 'app/ChatGPT.exe',
+      extensionExecutable: '', effectiveExecutable: 'app/ChatGPT.exe', category: 'windows.appExecutionAlias',
+      alias: 'chatgpt-desktop.exe',
+    },
+    {
+      applicationId: 'Skydive', appListEntry: 'none', appExecutable: 'app/ChatGPT.exe',
+      extensionExecutable: 'app/resources/skydive/Skydive.exe', effectiveExecutable: 'app/resources/skydive/Skydive.exe',
+      category: 'windows.appExecutionAlias', alias: 'openai-skydive-taskbar.exe',
+    },
+    {
+      applicationId: 'CodexChromeNativeHost', appListEntry: 'none', appExecutable: 'app/ChatGPT.exe',
+      extensionExecutable: 'app/resources/plugins/chrome/extension-host.exe',
+      effectiveExecutable: 'app/resources/plugins/chrome/extension-host.exe',
+      category: 'windows.appExecutionAlias', alias: 'codex-chrome-native-host.exe',
+    },
+    {
+      applicationId: 'CodexCoreCommandRunner', appListEntry: 'none', appExecutable: 'app/ChatGPT.exe',
+      extensionExecutable: 'app/resources/codex-command-runner.exe',
+      effectiveExecutable: 'app/resources/codex-command-runner.exe',
+      category: 'windows.appExecutionAlias', alias: 'codex-core-command-runner.exe',
+    },
+  ]));
+  assert.equal(records.length, 4);
+
+  const localAppData = 'C:\\Users\\张 三\\AppData\\Local';
+  const expected = path.win32.join(localAppData, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
+  assert.equal(
+    selectCodexExecutionAlias(records, { localAppData, exists: candidate => candidate === expected }),
+    expected,
+  );
+
+  const futureAlias = 'C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\codex-future.exe';
+  const futureRecord = [{
+    applicationId: 'App', appListEntry: '', appExecutable: 'app/Codex.exe',
+    extensionExecutable: '', effectiveExecutable: 'app\\Codex.exe', alias: 'codex-future.exe',
+  }];
+  assert.equal(
+    selectCodexExecutionAlias(futureRecord, { localAppData: 'C:\\Users\\dev\\AppData\\Local', exists: candidate => candidate === futureAlias }),
+    futureAlias,
+  );
+
+  const unsafe = [
+    { ...records[1], effectiveExecutable: 'app/ChatGPT.exe' },
+    { ...records[2], effectiveExecutable: 'app/ChatGPT.exe' },
+    { ...records[3], effectiveExecutable: 'app/ChatGPT.exe' },
+    { alias: '..\\evil.exe', effectiveExecutable: 'app/ChatGPT.exe' },
+    { alias: 'evil.bat', effectiveExecutable: 'app/ChatGPT.exe' },
+    { alias: 'desktop-helper.exe', effectiveExecutable: 'app/resources/helper.exe' },
+    { alias: 'desktop-helper.exe', effectiveExecutable: 'app/ChatGPT.exe\\..\\resources\\helper.exe' },
+  ];
+  assert.equal(selectCodexExecutionAlias(unsafe, { localAppData, exists: () => true }), null);
+});
+
+test('Windows launch entry guards, path helpers, and the helper launch script are safe on other machines', () => {
+  const protectedExe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe';
+  assert.equal(isProtectedWindowsAppsPath(protectedExe), true);
+  assert.equal(isProtectedWindowsAppsPath('D:/Program Files/WindowsApps/OpenAI.Codex_1/app/ChatGPT.exe'), true);
+  assert.equal(isProtectedWindowsAppsPath('C:\\Users\\a\\AppData\\Local\\Microsoft\\WindowsApps\\chatgpt-desktop.exe'), false);
+  assert.equal(isProtectedWindowsAppsPath('C:\\Users\\a\\AppData\\Local\\Programs\\Codex\\Codex.exe'), false);
+  assert.equal(isMainCodexExecutable('app/ChatGPT.exe'), true);
+  assert.equal(isMainCodexExecutable('app\\Codex.exe'), true);
+  assert.equal(isMainCodexExecutable('app/resources/Codex.exe'), false);
+  assert.equal(isSafeExecutionAlias('chatgpt-desktop.exe'), true);
+  assert.equal(isSafeExecutionAlias('../chatgpt-desktop.exe'), false);
+  assert.equal(isSafeExecutionAlias('C:escape.exe'), false);
+  assert.throws(() => assertSupportedCodexLaunchTarget(protectedExe), /WindowsApps/);
+  assert.throws(() => assertSupportedCodexLaunchTarget(''), /启动入口/);
+  assert.throws(() => buildExplorerLaunchScript({ exe: protectedExe, args: [] }), /WindowsApps/);
+  assert.throws(() => buildWmiLaunchScript({ exe: protectedExe, args: [] }), /WindowsApps/);
+  assert.throws(() => buildLaunchHelperScript({ exe: protectedExe, args: [] }), /WindowsApps/);
+
+  assert.equal(windowsPowerShellPath({ SystemRoot: 'D:\\WinNT', windir: 'E:\\Ignored' }), 'D:\\WinNT\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.equal(windowsPowerShellPath({ windir: 'E:\\Win32\\' }), 'E:\\Win32\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.equal(windowsPowerShellPath({}), 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.equal(windowsLocalAppData({ LOCALAPPDATA: 'D:\\Users\\张 三\\AppData\\Local' }, 'C:\\Users\\x'), 'D:\\Users\\张 三\\AppData\\Local');
+  assert.equal(windowsLocalAppData({}, 'D:\\Users\\张 三'), 'D:\\Users\\张 三\\AppData\\Local');
+  assert.equal(windowsLocalAppData({}, ''), '');
+
+  const alias = 'C:\\Users\\张 三\\AppData\\Local\\Microsoft\\WindowsApps\\chatgpt-desktop.exe';
+  const helperScript = buildLaunchHelperScript({
+    exe: alias,
+    args: ["--user-data-dir=C:\\Users\\O'Brien\\My Profile\\$weird", '--remote-debugging-port=9229', '--remote-allow-origins=*'],
+    envOverrides: { CODEX_HOME: "C:\\Users\\O'Brien\\codex home" },
+    resultPath: 'C:\\Temp\\result.json',
+  });
+  assert.match(helperScript, /System\.Diagnostics\.ProcessStartInfo/);
+  assert.match(helperScript, /UseShellExecute = \$false/);
+  assert.match(helperScript, /FileName = 'C:\\Users\\张 三\\AppData\\Local\\Microsoft\\WindowsApps\\chatgpt-desktop\.exe'/);
+  assert.match(helperScript, /Arguments = '.*O''Brien.*My Profile.*\$weird.*--remote-debugging-port=9229.*'/);
+  assert.match(helperScript, /EnvironmentVariables\['CODEX_HOME'\] = 'C:\\Users\\O''Brien\\codex home'/);
+  assert.doesNotMatch(helperScript, /Win32_Process/);
+
+  const explorerHelper = buildExplorerLaunchScript({
+    exe: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    args: ['-File', 'C:\\Users\\张 三\\AppData\\Local\\Temp\\launch helper.ps1'],
+    show: 0,
+  });
+  assert.match(explorerHelper, /ShellExecute\('C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe', '.*launch helper\.ps1.*', .+, 0\)/);
+});
+
+test('findCodexExecutable prefers the packaged alias and falls back to standalone installs', async () => {
+  const home = 'D:\\Users\\张 三';
+  const localAppData = 'D:\\Users\\张 三\\AppData\\Local';
+  const alias = path.win32.join(localAppData, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
+  const calls = [];
+  const packaged = await findCodexExecutable({
+    force: true,
+    deps: {
+      platform: 'win32',
+      env: { SystemRoot: 'D:\\WinNT', LOCALAPPDATA: '' },
+      homedir: () => home,
+      existsSync: candidate => candidate === alias,
+      runPowerShell: async (script, exe) => {
+        calls.push({ script, exe });
+        return JSON.stringify([{
+          applicationId: 'App', appExecutable: 'app/ChatGPT.exe', effectiveExecutable: 'app/ChatGPT.exe',
+          alias: 'chatgpt-desktop.exe',
+        }]);
+      },
+    },
+  });
+  assert.equal(packaged, alias);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].exe, 'D:\\WinNT\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+
+  const standalone = path.win32.join(localAppData, 'Programs', 'Codex', 'Codex.exe');
+  const fallback = await findCodexExecutable({
+    force: true,
+    deps: {
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows', LOCALAPPDATA: localAppData },
+      existsSync: candidate => candidate === standalone,
+      runPowerShell: async () => { throw new Error('Appx unavailable'); },
+    },
+  });
+  assert.equal(fallback, standalone);
+
+  const unreachable = await findCodexExecutable({
+    force: true,
+    deps: {
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows', LOCALAPPDATA: localAppData },
+      existsSync: candidate => isProtectedWindowsAppsPath(candidate),
+      runPowerShell: async () => JSON.stringify([{
+        applicationId: 'App', appExecutable: 'app/ChatGPT.exe', effectiveExecutable: 'app/ChatGPT.exe',
+        alias: 'chatgpt-desktop.exe',
+      }]),
+    },
+  });
+  assert.equal(unreachable, null);
 });
 
 test('launcher uses launchCodex with envOverrides only for isolated instances and stopInstance never kills', async t => {
