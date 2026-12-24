@@ -1,10 +1,15 @@
 {
   "name": "magpie-codex-tools",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Codex desktop UI enhancements (clickable usage bar & popovers, live request status, wallpaper, welcome/splash screen), per-provider Zstd compression, local Kanban, session & cache tools for Magpie.",
   "type": "module",
-  "private": true,
   "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "magpie",
+    "page",
+    "README.md"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/yihao0416-spec/magpie-codex-tools.git"

@@ -12,7 +12,7 @@ import {
   listCodexProcessPids as defaultListCodexProcessPids,
   terminateProcessAndWait as defaultTerminateProcessAndWait,
 } from './cdp-client.mjs';
-import { mergeLiveActivity, readActiveCodexActivity } from './activity.mjs';
+import { mergeLiveActivity, readThreadActivity, resolveThreadContext } from './activity.mjs';
 import { readAssetDataUrl } from './assets.mjs';
 import { createSessionStatsReader } from './session-stats.mjs';
 
@@ -131,11 +131,12 @@ export function createLauncher({
   const instancesRoot = path.join(dataDir, 'codex-instances');
   // Chromium 136+ refuses --remote-debugging-port on the default user-data-dir.
   const defaultUserDataDir = path.join(dataDir, 'codex-cdp-profile');
-  const bridges = new Map(); // id -> CdpBridge
-  const bridgeTitles = new Map(); // id -> active conversation title
-  const statsReaders = new Map(); // id -> SessionStatsReader
-  const lastStatsKeys = new Map(); // id -> serialized stats
-  const procs = new Map(); // id -> ChildProcess
+  const bridges = new Map(); // bridgeKey (`${instanceId}:${targetKey}`) -> CdpBridge
+  const bridgeContexts = new Map(); // bridgeKey -> { title, running }
+  const statsReaders = new Map(); // bridgeKey -> SessionStatsReader
+  const lastActivityKeys = new Map(); // bridgeKey -> serialized activity
+  const lastStatsKeys = new Map(); // bridgeKey -> serialized stats
+  const procs = new Map(); // instanceId -> ChildProcess
 
   // Auto-watcher state: pre-existing PIDs are snapshotted so live sessions are never killed.
   let seenPids = new Set();
@@ -144,7 +145,6 @@ export function createLauncher({
   let ticking = false;
   let lastTakeoverAt = 0;
   let lastTakeoverError = '';
-  let lastActivityKey = '';
   let activityTimer = null;
   let activityTickCount = 0;
 
@@ -175,22 +175,41 @@ export function createLauncher({
     return reader;
   }
 
-  async function buildStatsFor(instanceId, settings) {
-    const cur = settings || await readCurrentSettings();
-    if (!cur?.usage) return null;
-    const title = bridgeTitles.get(instanceId) || '';
-    if (!title) return null;
-    const breakdown = typeof getLastBreakdown === 'function' ? (getLastBreakdown() || null) : null;
-    return getStatsReader(instanceId).read(title, breakdown).catch(() => null);
+  function getBridgeContext(instanceId) {
+    return bridgeContexts.get(instanceId) || { title: '', running: null };
   }
 
-  async function buildActivity(settings) {
+  async function buildStatsFor(instanceId, settings, threadCtx) {
+    const cur = settings || await readCurrentSettings();
+    if (!cur?.usage) return null;
+    const ctx = getBridgeContext(instanceId);
+    if (!ctx.title) return null;
+    const resolved = threadCtx !== undefined ? threadCtx : await resolveThreadContext({ codexHome: home(), title: ctx.title });
+    const breakdown = typeof getLastBreakdown === 'function' ? (getLastBreakdown(resolved?.id || '') || null) : null;
+    return getStatsReader(instanceId).read(ctx.title, breakdown).catch(() => null);
+  }
+
+  async function buildActivityFor(instanceId, settings, threadCtx) {
     const cur = settings || await readCurrentSettings();
     if (cur?.enhance?.requestStatus === false) return null;
+    const ctx = getBridgeContext(instanceId);
+    const resolved = threadCtx !== undefined ? threadCtx : await resolveThreadContext({ codexHome: home(), title: ctx.title });
+    const childThreadIds = resolved ? resolved.children.map(c => c.id) : [];
+    const sessionIds = resolved ? [resolved.id, ...childThreadIds] : [];
+    const jsonlActive = resolved
+      ? await readThreadActivity({ codexHome: home(), threadContext: resolved }).catch(() => [])
+      : [];
     const relayInFlight = typeof getRelayInFlight === 'function' ? (getRelayInFlight() || []) : [];
-    const lastCompleted = typeof getLastCompleted === 'function' ? (getLastCompleted() || null) : null;
-    const jsonlActive = await readActiveCodexActivity({ codexHome: home() }).catch(() => []);
-    return mergeLiveActivity({ relayInFlight, jsonlActive, lastCompleted });
+    const lastCompleted = typeof getLastCompleted === 'function' ? (getLastCompleted(sessionIds) || null) : null;
+    return mergeLiveActivity({
+      relayInFlight,
+      jsonlActive,
+      lastCompleted,
+      threadId: resolved?.id || '',
+      childThreadIds,
+      threadModel: resolved?.model || '',
+      domRunning: ctx.running,
+    });
   }
 
   function syncActivityTimer() {
@@ -205,7 +224,7 @@ export function createLauncher({
     } else if (bridges.size === 0 && activityTimer) {
       clearInterval(activityTimer);
       activityTimer = null;
-      lastActivityKey = '';
+      lastActivityKeys.clear();
       lastStatsKeys.clear();
     }
   }
@@ -220,20 +239,29 @@ export function createLauncher({
       metrics: settings?.metrics !== false,
       hotkey: settings?.hotkey !== false,
     };
+    const ctx = getBridgeContext(instanceId);
+    const threadCtx = ctx.title ? await resolveThreadContext({ codexHome: home(), title: ctx.title }) : null;
     const [assets, activity, stats] = await Promise.all([
       buildAssets(enhance),
-      buildActivity(settings),
-      buildStatsFor(instanceId, settings),
+      buildActivityFor(instanceId, settings, threadCtx),
+      buildStatsFor(instanceId, settings, threadCtx),
     ]);
     return { widget, enhance, assets, activity, stats };
   }
 
   async function handleHostEvent(instanceId, payload) {
     if (!payload || typeof payload.action !== 'string') return;
-    if (payload.action === 'title') {
+    if (payload.action === 'context' || payload.action === 'title') {
+      const prev = getBridgeContext(instanceId);
       const nextTitle = typeof payload.title === 'string' ? payload.title.trim() : '';
-      bridgeTitles.set(instanceId, nextTitle);
-      await pushStatsFor(instanceId, { force: true }).catch(() => {});
+      const nextRunning = payload.action === 'context'
+        ? (typeof payload.running === 'boolean' ? payload.running : null)
+        : prev.running;
+      bridgeContexts.set(instanceId, { title: nextTitle, running: nextRunning });
+      await Promise.all([
+        pushStatsFor(instanceId, { force: true }).catch(() => {}),
+        pushActivityFor(instanceId, { force: true }).catch(() => {}),
+      ]);
       return;
     }
     if (payload.action === 'toggle_usage') {
@@ -241,31 +269,56 @@ export function createLauncher({
     }
   }
 
+  function isInstanceConnected(instanceId) {
+    const prefix = instanceId + ':';
+    for (const [key, bridge] of bridges) {
+      if (key.startsWith(prefix) && bridge?.connected) return true;
+    }
+    return false;
+  }
+
+  function cleanupBridge(bridgeKey) {
+    bridges.delete(bridgeKey);
+    bridgeContexts.delete(bridgeKey);
+    lastActivityKeys.delete(bridgeKey);
+    lastStatsKeys.delete(bridgeKey);
+    statsReaders.delete(bridgeKey);
+  }
+
   async function attachCdp(instanceId, port) {
-    const existing = bridges.get(instanceId);
-    if (existing?.connected) return existing;
     const targets = await listCdpTargets(port);
     if (!targets.length) return null;
-    const target = targets.find(t => String(t.url || '').startsWith('app://')) || targets[0];
-    const bridge = new CdpBridge(target.webSocketDebuggerUrl, {
-      onHostEvent: payload => handleHostEvent(instanceId, payload),
-      onClose: () => {
-        if (bridges.get(instanceId) === bridge) {
-          bridges.delete(instanceId);
-          bridgeTitles.delete(instanceId);
-          lastStatsKeys.delete(instanceId);
-          statsReaders.delete(instanceId);
-        }
+    const appTargets = targets.filter(t => String(t.url || '').startsWith('app://'));
+    const chosen = appTargets.length ? appTargets : [targets[0]];
+    const prefix = instanceId + ':';
+
+    for (const target of chosen) {
+      const targetKey = String(target.id || target.webSocketDebuggerUrl || '0');
+      const bridgeKey = prefix + targetKey;
+      const existing = bridges.get(bridgeKey);
+      if (existing?.connected) continue;
+
+      const bridge = new CdpBridge(target.webSocketDebuggerUrl, {
+        onHostEvent: payload => handleHostEvent(bridgeKey, payload),
+        onClose: () => {
+          if (bridges.get(bridgeKey) === bridge) cleanupBridge(bridgeKey);
+          syncActivityTimer();
+        },
+      });
+      try {
+        const state = await buildInjectState(bridgeKey);
+        await bridge.connect(state);
+        bridges.set(bridgeKey, bridge);
+        lastActivityKeys.set(bridgeKey, JSON.stringify(state.activity ?? null));
+        lastStatsKeys.set(bridgeKey, JSON.stringify(state.stats ?? null));
         syncActivityTimer();
-      },
-    });
-    const state = await buildInjectState(instanceId);
-    await bridge.connect(state);
-    bridges.set(instanceId, bridge);
-    lastActivityKey = JSON.stringify(state.activity ?? null);
-    lastStatsKeys.set(instanceId, JSON.stringify(state.stats ?? null));
-    syncActivityTimer();
-    return bridge;
+      } catch {}
+    }
+
+    for (const [key, bridge] of bridges) {
+      if (key.startsWith(prefix) && bridge?.connected) return bridge;
+    }
+    return null;
   }
 
   async function waitAndAttach(instanceId, port, timeoutMs = attachTimeoutMs) {
@@ -293,16 +346,13 @@ export function createLauncher({
     if (ticking) return;
     ticking = true;
     try {
-      // 1. Always passively attach if CDP port 9229 is already listening.
-      if (!bridges.get('default')?.connected) {
-        const targets = await listCdpTargets(DEFAULT_PORT);
-        if (targets.length > 0) {
-          await attachCdp('default', DEFAULT_PORT).catch(() => {});
-          return;
-        }
-      } else {
+      // 1. Always passively attach to ALL open CDP targets on port 9229 (including newly opened windows).
+      const targets = await listCdpTargets(DEFAULT_PORT);
+      if (targets.length > 0) {
+        await attachCdp('default', DEFAULT_PORT).catch(() => {});
         return;
       }
+      if (isInstanceConnected('default')) return;
 
       // 2. Check auto-inject setting before inspecting processes.
       const enhance = (await readCurrentSettings())?.enhance || {};
@@ -407,10 +457,10 @@ export function createLauncher({
     const instances = await Promise.all(defs.map(async def => {
       const targets = await listCdpTargets(def.port);
       const cdpReady = targets.length > 0;
-      const connected = Boolean(bridges.get(def.id)?.connected);
-      if (cdpReady && !connected) {
+      if (cdpReady) {
         attachCdp(def.id, def.port).catch(() => {});
       }
+      const connected = isInstanceConnected(def.id);
       return {
         id: def.id,
         name: def.name,
@@ -490,15 +540,13 @@ export function createLauncher({
   }
 
   async function stopInstance(id = 'default') {
-    const bridge = bridges.get(id);
-    if (bridge) {
+    const prefix = id + ':';
+    const matching = [...bridges.entries()].filter(([key]) => key.startsWith(prefix));
+    for (const [key, bridge] of matching) {
       await bridge.close().catch(() => {});
-      bridges.delete(id);
-      bridgeTitles.delete(id);
-      lastStatsKeys.delete(id);
-      statsReaders.delete(id);
-      syncActivityTimer();
+      cleanupBridge(key);
     }
+    if (matching.length) syncActivityTimer();
     const proc = procs.get(id);
     if (proc) {
       try { proc.kill(); } catch {}
@@ -550,13 +598,20 @@ export function createLauncher({
     return status();
   }
 
+  async function pushActivityFor(instanceId, { force = false } = {}) {
+    const bridge = bridges.get(instanceId);
+    if (!bridge?.connected) return;
+    const settings = await readCurrentSettings();
+    const activity = await buildActivityFor(instanceId, settings);
+    const key = JSON.stringify(activity ?? null);
+    if (!force && key === lastActivityKeys.get(instanceId)) return;
+    lastActivityKeys.set(instanceId, key);
+    await bridge.pushActivity(activity);
+  }
+
   async function pushActivityToAll({ force = false } = {}) {
     if (!bridges.size) return;
-    const activity = await buildActivity();
-    const key = JSON.stringify(activity ?? null);
-    if (!force && key === lastActivityKey) return;
-    lastActivityKey = key;
-    await Promise.all([...bridges.values()].map(b => b.pushActivity(activity)));
+    await Promise.all([...bridges.keys()].map(id => pushActivityFor(id, { force })));
   }
 
   async function pushStatsFor(instanceId, { force = false } = {}) {
@@ -579,7 +634,7 @@ export function createLauncher({
     if (!bridges.size) return;
     await Promise.all([...bridges.entries()].map(async ([id, bridge]) => {
       const state = await buildInjectState(id);
-      lastActivityKey = JSON.stringify(state.activity ?? null);
+      lastActivityKeys.set(id, JSON.stringify(state.activity ?? null));
       lastStatsKeys.set(id, JSON.stringify(state.stats ?? null));
       await bridge.pushState(state);
     }));

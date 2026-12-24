@@ -330,8 +330,8 @@ export async function startPageService(input, options = {}) {
     projectsStorePath,
     getSettings: () => readSettings(settingsFile),
     getRelayInFlight: () => relay.getInFlight(),
-    getLastCompleted: () => relay.getLastCompleted(),
-    getLastBreakdown: () => relay.getLastBreakdown(),
+    getLastCompleted: ids => relay.getLastCompleted(ids),
+    getLastBreakdown: id => relay.getLastBreakdown(id),
     onToggleUsage: async () => {
       const cur = await readSettings(settingsFile);
       await controls.change('usage', !cur.usage);

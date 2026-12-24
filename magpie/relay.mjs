@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import { existsSync } from 'node:fs';
 import { VALID_PROVIDER_ID } from './config.mjs';
-import { extractModelFromBody, parseSseChunk, shortModelName } from './activity.mjs';
+import { extractModelFromBody, extractSessionIdFromBody, parseSseChunk, shortModelName } from './activity.mjs';
 import { createUpstreamFetch } from './upstream.mjs';
 
 const execute = promisify(execFile);
@@ -230,21 +230,29 @@ export function createRelayHandler({ targets, enabled, report, onActivity, onBre
     stripConnection(headers);
     headers.set('accept-encoding', 'identity');
     const body = request.method === 'POST' ? new Uint8Array(await request.arrayBuffer()) : undefined;
-    if (body && request.method === 'POST' && suffix === '/responses' && typeof onBreakdown === 'function') {
+    const isResponsesPost = request.method === 'POST' && suffix === '/responses';
+    const sessionId = isResponsesPost
+      ? (request.headers.get('session_id') ||
+         request.headers.get('x-session-id') ||
+         request.headers.get('conversation_id') ||
+         extractSessionIdFromBody(body) ||
+         '').trim()
+      : '';
+    if (body && isResponsesPost && typeof onBreakdown === 'function') {
       const breakdown = extractContextBreakdown(body);
-      if (breakdown) onBreakdown(id, breakdown);
+      if (breakdown) onBreakdown(id, { ...breakdown, sessionId });
     }
-    const isResponsesPost = request.method === 'POST' && suffix === '/responses' && typeof onActivity === 'function';
-    const reqId = isResponsesPost ? randomUUID() : '';
-    const acc = isResponsesPost
+    const trackActivity = isResponsesPost && typeof onActivity === 'function';
+    const reqId = trackActivity ? randomUUID() : '';
+    const acc = trackActivity
       ? { model: extractModelFromBody(body), deltaChars: 0, estOutputTokens: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0 }
       : null;
-    const decoder = isResponsesPost ? new TextDecoder('utf-8', { fatal: false }) : null;
+    const decoder = trackActivity ? new TextDecoder('utf-8', { fatal: false }) : null;
     let carry = '';
     let lastEmitAt = 0;
     let ended = false;
     let finish = () => {};
-    if (isResponsesPost) {
+    if (trackActivity) {
       finish = () => {
         if (ended) return;
         ended = true;
@@ -258,6 +266,7 @@ export function createRelayHandler({ targets, enabled, report, onActivity, onBre
         }
         onActivity('end', {
           id: reqId,
+          sessionId,
           model: shortModelName(acc.model),
           estOutputTokens: acc.estOutputTokens,
           totalTokens: acc.totalTokens,
@@ -265,7 +274,7 @@ export function createRelayHandler({ targets, enabled, report, onActivity, onBre
           endedAt: Date.now(),
         });
       };
-      onActivity('start', { id: reqId, provider: id, model: acc.model, startedAt: Date.now() });
+      onActivity('start', { id: reqId, provider: id, sessionId, model: acc.model, startedAt: Date.now() });
       if (request.signal?.aborted) finish();
       else request.signal?.addEventListener?.('abort', finish, { once: true });
     }
@@ -289,7 +298,7 @@ export function createRelayHandler({ targets, enabled, report, onActivity, onBre
         redirect: 'manual', decompress: false, timeout: false });
       const reply = new Headers(upstream.headers);
       stripConnection(reply);
-      if (isResponsesPost) {
+      if (trackActivity) {
         onActivity('headers', { id: reqId, status: upstream.status });
         const ct = (reply.get('content-type') || '').toLowerCase();
         const inspectChunks = ct.includes('text/event-stream') || ct.includes('application/json');
@@ -344,21 +353,39 @@ export function relayController(directory, { onActivityChange } = {}) {
   const lastByRoute = new Map();
   const statsByRoute = new Map();
   const inFlight = new Map();
-  let lastCompleted = null;
-  let lastBreakdown = null;
+  const lastCompletedBySession = new Map();
+  const lastBreakdownBySession = new Map();
   let clearCompletedTimer = null;
+  const DEFAULT_KEY = '__default__';
+  const pruneCompleted = () => {
+    const cutoff = Date.now() - 6000;
+    for (const [k, v] of lastCompletedBySession) {
+      if (!v || v.endedAt < cutoff) lastCompletedBySession.delete(k);
+    }
+  };
+  const pruneBreakdowns = () => {
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    for (const [k, v] of lastBreakdownBySession) {
+      if (!v || v.time < cutoff) lastBreakdownBySession.delete(k);
+    }
+  };
   const read = () => readRoutes(directory);
   const emptyStats = () => ({ requests: 0, compressed: 0, skipped: 0, originalBytes: 0, sentBytes: 0, savedBytes: 0 });
   const handler = createRelayHandler({
     targets,
     plainRoutes,
     enabled: id => enabledIds.has(id),
-    onBreakdown: (_id, breakdown) => { lastBreakdown = breakdown; },
+    onBreakdown: (_id, breakdown) => {
+      pruneBreakdowns();
+      const key = breakdown?.sessionId || DEFAULT_KEY;
+      lastBreakdownBySession.set(key, breakdown);
+    },
     onActivity: (event, payload) => {
       if (event === 'start') {
         inFlight.set(payload.id, {
           id: payload.id,
           provider: payload.provider,
+          sessionId: payload.sessionId || '',
           model: payload.model || '',
           phase: 'requesting',
           startedAt: payload.startedAt,
@@ -391,7 +418,9 @@ export function relayController(directory, { onActivityChange } = {}) {
             const outputTokens = payload.outputTokens || entry.outputTokens || 0;
             const estOutputTokens = payload.estOutputTokens || entry.estOutputTokens || 0;
             const exact = totalTokens || outputTokens;
-            lastCompleted = {
+            const sessionId = payload.sessionId || entry.sessionId || '';
+            const completed = {
+              sessionId,
               model: payload.model || entry.model || '',
               startedAt: entry.startedAt,
               endedAt,
@@ -400,12 +429,12 @@ export function relayController(directory, { onActivityChange } = {}) {
               outputTokens,
               approxTokens: !exact && estOutputTokens > 0,
             };
+            pruneCompleted();
+            lastCompletedBySession.set(sessionId || DEFAULT_KEY, completed);
             clearTimeout(clearCompletedTimer);
             clearCompletedTimer = setTimeout(() => {
-              if (lastCompleted && Date.now() - lastCompleted.endedAt >= 6000) {
-                lastCompleted = null;
-                onActivityChange?.();
-              }
+              pruneCompleted();
+              onActivityChange?.();
             }, 6200);
             clearCompletedTimer.unref?.();
           }
@@ -518,14 +547,37 @@ export function relayController(directory, { onActivityChange } = {}) {
       }
       return Array.from(inFlight.values());
     },
-    getLastCompleted() {
-      if (lastCompleted && Date.now() - lastCompleted.endedAt <= 6000) return lastCompleted;
-      lastCompleted = null;
-      return null;
+    getLastCompleted(sessionIds) {
+      pruneCompleted();
+      if (sessionIds === undefined) {
+        let newest = null;
+        for (const v of lastCompletedBySession.values()) {
+          if (!newest || v.endedAt > newest.endedAt) newest = v;
+        }
+        return newest;
+      }
+      const list = Array.isArray(sessionIds) ? sessionIds : [...(sessionIds || [])];
+      let newest = null;
+      for (const sid of list) {
+        if (!sid) continue;
+        const entry = lastCompletedBySession.get(sid);
+        if (entry && (!newest || entry.endedAt > newest.endedAt)) newest = entry;
+      }
+      return newest;
     },
-    getLastBreakdown() {
-      if (lastBreakdown && Date.now() - lastBreakdown.time <= 30 * 60 * 1000) return lastBreakdown;
-      return null;
+    getLastBreakdown(sessionId) {
+      pruneBreakdowns();
+      if (sessionId === undefined) {
+        let newest = null;
+        for (const v of lastBreakdownBySession.values()) {
+          if (!newest || v.time > newest.time) newest = v;
+        }
+        return newest;
+      }
+      if (sessionId) {
+        return lastBreakdownBySession.get(sessionId) || lastBreakdownBySession.get(DEFAULT_KEY) || null;
+      }
+      return lastBreakdownBySession.get(DEFAULT_KEY) || null;
     },
   };
 }

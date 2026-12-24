@@ -322,10 +322,10 @@ export function createSessionStatsReader({ codexHome } = {}) {
     let db;
     try {
       db = await openDatabase(dbPath, { readOnly: true });
-      const exactRows = db.prepare(
-        "SELECT rollout_path FROM threads WHERE archived = 0 AND (name = ? OR ((name IS NULL OR name = '') AND title = ?)) LIMIT 2",
-      ).all(clean, clean);
-      let match = exactRows.length === 1 ? exactRows[0]?.rollout_path : null;
+      const exactRow = db.prepare(
+        "SELECT rollout_path FROM threads WHERE archived = 0 AND (name = ? OR ((name IS NULL OR name = '') AND title = ?)) ORDER BY updated_at DESC LIMIT 1",
+      ).get(clean, clean);
+      let match = exactRow?.rollout_path || null;
 
       if (!match && (clean.endsWith('…') || clean.endsWith('...'))) {
         const prefix = clean.replace(/(?:…|\.{3})+$/, '').trim();

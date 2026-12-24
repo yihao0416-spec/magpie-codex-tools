@@ -71,6 +71,7 @@
   let splashTimer;
   let openPopover = null; // 'stats' | 'tokens' | 'context' | null
   let lastReportedTitle = null;
+  let lastReportedRunning = null;
   let cachedBaseDark = null;
 
   function sendHost(payload) {
@@ -81,27 +82,49 @@
     } catch {}
   }
 
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function isCodexToolsNode(node) {
+    let cur = node && node.nodeType === 1 ? node : node?.parentElement;
+    for (let i = 0; i < 6 && cur; i++, cur = cur.parentElement) {
+      if (typeof cur.id === 'string' && cur.id.startsWith('codex-tools-')) return true;
+    }
+    return false;
+  }
+
   function getTitle() {
-    const el = document.querySelector('[class*="text-conversation-title"]');
-    return el ? (el.textContent || '').trim() : '';
+    const els = document.querySelectorAll('[class*="text-conversation-title"]');
+    for (const el of els) {
+      if (!isElementVisible(el)) continue;
+      const text = (el.textContent || '').trim();
+      if (text) return text;
+    }
+    return '';
   }
 
   function getComposer() {
-    return document.querySelector('.ProseMirror[contenteditable="true"]') ||
-      document.querySelector('[contenteditable="true"].ProseMirror');
+    const els = document.querySelectorAll('.ProseMirror[contenteditable="true"], [contenteditable="true"].ProseMirror');
+    for (const el of els) {
+      if (isElementVisible(el)) return el;
+    }
+    return els[0] || null;
   }
 
   function getComposerCard() {
+    const cards = document.querySelectorAll('[class*="ComposerLayoutRoot"], [class*="ComposerSurface"]');
+    for (const card of cards) {
+      if (isElementVisible(card)) return card;
+    }
     const editor = getComposer();
     if (!editor) return null;
-    let cur = editor.parentElement;
-    for (let i = 0; i < 12 && cur; i++, cur = cur.parentElement) {
-      const cls = String(cur.className || '');
-      if (cls.includes('ComposerLayoutRoot') || cls.includes('ComposerSurface')) return cur;
-    }
     let rounded = null;
-    cur = editor.parentElement;
+    let cur = editor.parentElement;
     for (let i = 0; i < 10 && cur; i++, cur = cur.parentElement) {
+      if (!isElementVisible(cur)) continue;
       try {
         const cs = getComputedStyle(cur);
         const radius = parseFloat(cs.borderTopLeftRadius) || 0;
@@ -577,7 +600,7 @@
     const url = state.assets?.splashUrl || '';
     const title = (e.welcomeTitle || '').trim();
     const subtitle = (e.welcomeSubtitle || '').trim();
-    const hasMessages = Boolean(document.querySelector('[data-message-author-role]'));
+    const hasMessages = [...document.querySelectorAll('[data-message-author-role]')].some(isElementVisible);
     const hasTitle = Boolean(getTitle());
     if (!e.welcomeEnabled || (!url && !title && !subtitle) || hasMessages || hasTitle) {
       if (existing) existing.remove();
@@ -904,16 +927,37 @@
     if (openPopover) renderPopover();
   }
 
-  function syncTitle() {
+  function isComposerRunning() {
+    const card = getComposerCard();
+    if (!card) return null;
+    const buttons = card.querySelectorAll('button');
+    for (const btn of buttons) {
+      const aria = (btn.getAttribute('aria-label') || '').trim();
+      if (/^(停止|Stop|Cancel|取消|中止)/i.test(aria)) return true;
+    }
+    return false;
+  }
+
+  function syncContext() {
     const title = getTitle();
-    if (title !== lastReportedTitle) {
+    const running = isComposerRunning();
+    const titleChanged = lastReportedTitle !== null && title !== lastReportedTitle;
+    if (titleChanged) {
+      state.activity = null;
+      state.stats = null;
+      closePopover();
+    } else if (running === false && state.activity && state.activity.phase !== 'done') {
+      state.activity = null;
+    }
+    if (title !== lastReportedTitle || running !== lastReportedRunning) {
       lastReportedTitle = title;
-      sendHost({ action: 'title', title });
+      lastReportedRunning = running;
+      sendHost({ action: 'context', title, running });
     }
   }
 
   function refreshDom() {
-    syncTitle();
+    syncContext();
     renderWallpaper();
     renderWelcomeBanner();
     renderRequestStatus();
@@ -1018,8 +1062,16 @@
   applyTheme();
   refreshDom();
   maybeShowSplash();
-  observer = new MutationObserver(scheduleRefresh);
-  observer.observe(document.documentElement, { childList: true, subtree: true });
+  observer = new MutationObserver(mutations => {
+    if (mutations.length && mutations.every(m => isCodexToolsNode(m.target))) return;
+    scheduleRefresh();
+  });
+  observer.observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-label'],
+  });
   document.addEventListener('mousedown', onGlobalMouseDown, true);
   document.addEventListener('keydown', onGlobalKeyDown, true);
   window.addEventListener('resize', onGlobalResize);

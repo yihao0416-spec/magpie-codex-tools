@@ -165,18 +165,22 @@ test('hyphenated provider IDs route through createRelayHandler with independent 
 
 test('createRelayHandler tracks in-flight activity lifecycle for concurrent responses', async () => {
   const events = [];
+  const breakdowns = [];
   const activeIds = new Set();
   const maxConcurrent = { value: 0 };
-  const bodyA = JSON.stringify({ model: 'cccccc/gpt-6-luna', input: 'hi a' });
-  const bodyB = JSON.stringify({ model: 'codex666ai/gpt-6.3-astra', input: 'hi b' });
+  const bodyA = JSON.stringify({ prompt_cache_key: 'thread-a-0001', model: 'cccccc/gpt-6-luna', input: 'hi a' });
+  const bodyB = JSON.stringify({ prompt_cache_key: 'thread-b-0002', model: 'codex666ai/gpt-6.3-astra', input: 'hi b' });
 
   const handle = createRelayHandler({
     targets: new Map([['cccccc', 'https://a.example/v1']]),
     enabled: () => false,
     report: () => {},
     compress: zstdCompressSync,
+    onBreakdown(_id, payload) {
+      breakdowns.push(payload);
+    },
     onActivity(type, payload) {
-      events.push({ type, model: payload.model, status: payload.status, totalTokens: payload.totalTokens, outputTokens: payload.outputTokens });
+      events.push({ type, sessionId: payload.sessionId, model: payload.model, status: payload.status, totalTokens: payload.totalTokens, outputTokens: payload.outputTokens });
       if (type === 'start') {
         activeIds.add(payload.id);
         maxConcurrent.value = Math.max(maxConcurrent.value, activeIds.size);
@@ -216,6 +220,9 @@ test('createRelayHandler tracks in-flight activity lifecycle for concurrent resp
   assert.equal(activeIds.size, 0);
   assert.equal(maxConcurrent.value, 2);
   assert.deepEqual(events.filter(e => e.type === 'start').map(e => e.model), ['gpt-6-luna', 'gpt-6.3-astra']);
+  assert.deepEqual(events.filter(e => e.type === 'start').map(e => e.sessionId), ['thread-a-0001', 'thread-b-0002']);
+  assert.deepEqual(events.filter(e => e.type === 'end').map(e => e.sessionId), ['thread-a-0001', 'thread-b-0002']);
+  assert.deepEqual(breakdowns.map(b => b.sessionId), ['thread-a-0001', 'thread-b-0002']);
   assert.equal(events.filter(e => e.type === 'headers').length, 2);
   assert.ok(events.some(e => e.type === 'progress' && e.totalTokens === 542));
   assert.deepEqual(events.filter(e => e.type === 'end').map(e => e.totalTokens), [542, 542]);

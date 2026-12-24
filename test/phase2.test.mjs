@@ -5,7 +5,16 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { extractModelFromBody, mergeLiveActivity, parseSseChunk, parseTailActivity, readActiveCodexActivity } from '../magpie/activity.mjs';
+import {
+  extractModelFromBody,
+  extractSessionIdFromBody,
+  mergeLiveActivity,
+  parseSseChunk,
+  parseTailActivity,
+  readActiveCodexActivity,
+  readThreadActivity,
+  resolveThreadContext,
+} from '../magpie/activity.mjs';
 import { clearAsset, getAssetFlags, readAssetDataUrl, saveAsset } from '../magpie/assets.mjs';
 import { createSessionStatsReader, parseSessionJsonl } from '../magpie/session-stats.mjs';
 import { addTask, deleteTask, listProjects, updateTask, upsertProject } from '../magpie/projects.mjs';
@@ -176,12 +185,123 @@ test('activity helpers extract model, detect active JSONL turns, and prioritize 
     relayInFlight: [],
     jsonlActive: [],
     lastCompleted: { model: 'gpt-6.2-sol', startedAt: now - 8000, endedAt: now - 1000, durationSec: 7, tokens: 2048, outputTokens: 256, approxTokens: false },
+    domRunning: false,
     now,
   });
   assert.equal(mergedDone.phase, 'done');
   assert.equal(mergedDone.label, '已完成');
   assert.equal(mergedDone.tokens, 2048);
   assert.equal(mergedDone.durationSec, 7);
+});
+
+test('per-session isolation prevents background threads and relay requests from leaking into idle views', async t => {
+  const bigBody = Buffer.from(JSON.stringify({
+    instructions: 'x'.repeat(18000),
+    prompt_cache_key: '01a28727-9932-7f03-9979-845b38fe5024',
+    model: 'codex666ai/gpt-6.3-astra',
+    input: 'hi',
+  }));
+  assert.equal(extractSessionIdFromBody(bigBody), '01a28727-9932-7f03-9979-845b38fe5024');
+
+  const now = Date.parse('2026-12-24T05:20:00.000Z');
+  const activeA = [
+    JSON.stringify({ timestamp: '2026-12-24T05:19:40.000Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ timestamp: '2026-12-24T05:19:41.000Z', type: 'turn_context', payload: { model: 'cccccc/gpt-6.2-sol' } }),
+  ].join('\n') + '\n';
+  const activeB = [
+    JSON.stringify({ timestamp: '2026-12-24T05:19:45.000Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ timestamp: '2026-12-24T05:19:46.000Z', type: 'turn_context', payload: { model: 'codex666ai/gpt-6.3-astra' } }),
+  ].join('\n') + '\n';
+  const activeChildA = [
+    JSON.stringify({ timestamp: '2026-12-24T05:19:50.000Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ timestamp: '2026-12-24T05:19:51.000Z', type: 'turn_context', payload: { model: 'cccccc/gpt-6.2-sol' } }),
+  ].join('\n') + '\n';
+
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-iso-'));
+  t.after(() => rm(codexHome, { recursive: true, force: true }));
+  const sessDir = path.join(codexHome, 'sessions');
+  await mkdir(sessDir, { recursive: true });
+  const fa = path.join(sessDir, 'a.jsonl');
+  const fb = path.join(sessDir, 'b.jsonl');
+  const fca = path.join(sessDir, 'child-a.jsonl');
+  await writeFile(fa, activeA, 'utf8');
+  await writeFile(fb, activeB, 'utf8');
+  await writeFile(fca, activeChildA, 'utf8');
+  const mtimeSec = now / 1000;
+  await Promise.all([utimes(fa, mtimeSec, mtimeSec), utimes(fb, mtimeSec, mtimeSec), utimes(fca, mtimeSec, mtimeSec)]);
+
+  const db = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'));
+  db.exec(`CREATE TABLE threads (
+    id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+    cwd TEXT, title TEXT, name TEXT, model TEXT, tokens_used INTEGER, archived INTEGER,
+    is_pinned INTEGER, attached_thread_parent_id TEXT
+  )`);
+  const ins = db.prepare(
+    'INSERT INTO threads (id, rollout_path, created_at, updated_at, cwd, title, name, model, tokens_used, archived, is_pinned, attached_thread_parent_id) ' +
+    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  ins.run('thread-a', fa, 1, 100, 'E:\\w', 'Session A full', 'Session A', 'cccccc/gpt-6.2-sol', 10, 0, 0, null);
+  ins.run('thread-child-a', fca, 1, 101, 'E:\\w', 'Subagent A', '', 'cccccc/gpt-6.2-sol', 10, 0, 0, 'thread-a');
+  ins.run('thread-b', fb, 1, 200, 'E:\\w', 'Session B full', 'Session B', 'codex666ai/gpt-6.3-astra', 10, 0, 0, null);
+  ins.run('thread-dup-old', fb, 1, 50, 'E:\\w', 'Dup full', 'Dup Name', 'codex666ai/gpt-6.3-astra', 10, 0, 0, null);
+  ins.run('thread-dup-new', fa, 1, 300, 'E:\\w', 'Dup full', 'Dup Name', 'cccccc/gpt-6.2-sol', 10, 0, 0, null);
+  db.close();
+
+  // Duplicate unarchived thread names must resolve to the most recently updated thread.
+  const dupCtx = await resolveThreadContext({ codexHome, title: 'Dup Name' });
+  assert.equal(dupCtx?.id, 'thread-dup-new');
+
+  // Only thread-a and its child subagent should be returned (NOT thread-b).
+  const onlyA = await readThreadActivity({ codexHome, title: 'Session A', now, maxAgeMs: 180_000 });
+  assert.deepEqual(onlyA.map(x => x.threadId).sort(), ['thread-a', 'thread-child-a']);
+
+  // Another session's relay request MUST NOT show up on thread-a.
+  const leaked = mergeLiveActivity({
+    relayInFlight: [{ sessionId: 'thread-b', model: 'gpt-6.3-astra', phase: 'streaming', startedAt: now - 3000 }],
+    jsonlActive: [],
+    threadId: 'thread-a',
+    domRunning: true,
+    now,
+  });
+  assert.equal(leaked, null);
+
+  // Idle composer (domRunning: false) hides untagged relay & JSONL active states.
+  const idleGuard = mergeLiveActivity({
+    relayInFlight: [{ sessionId: '', model: 'gpt-6.2-sol', phase: 'streaming', startedAt: now - 3000 }],
+    jsonlActive: onlyA,
+    threadId: 'thread-a',
+    threadModel: 'gpt-6.2-sol',
+    domRunning: false,
+    now,
+  });
+  assert.equal(idleGuard, null);
+
+  // Matching thread-a relay + child subagent reports extra: 1 accurately.
+  const matched = mergeLiveActivity({
+    relayInFlight: [
+      { sessionId: 'thread-a', model: 'gpt-6.2-sol', phase: 'streaming', startedAt: now - 4000, estOutputTokens: 80 },
+      { sessionId: 'thread-b', model: 'gpt-6.3-astra', phase: 'requesting', startedAt: now - 2000 },
+    ],
+    jsonlActive: onlyA,
+    threadId: 'thread-a',
+    childThreadIds: ['thread-child-a'],
+    domRunning: true,
+    now,
+  });
+  assert.equal(matched.model, 'gpt-6.2-sol');
+  assert.equal(matched.phase, 'streaming');
+  assert.equal(matched.extra, 1);
+
+  // Completed receipt from thread-b MUST NOT show on thread-a.
+  const wrongDone = mergeLiveActivity({
+    relayInFlight: [],
+    jsonlActive: [],
+    lastCompleted: { sessionId: 'thread-b', model: 'gpt-6.3-astra', startedAt: now - 5000, endedAt: now - 1000, durationSec: 4, tokens: 900 },
+    threadId: 'thread-a',
+    domRunning: false,
+    now,
+  });
+  assert.equal(wrongDone, null);
 });
 
 test('session-stats computes P2 tokens, P3 context split, and P4 timing metrics', async t => {
@@ -266,6 +386,8 @@ test('cdp-runtime.js parses cleanly with zero syntax errors', async () => {
   assert.ok(source.includes('codex-tools-welcome'));
   assert.ok(source.includes('getComposerCard'));
   assert.ok(source.includes('ComposerLayoutRoot'));
+  assert.ok(source.includes('isElementVisible'));
+  assert.ok(source.includes('attributeFilter'));
   assert.ok(source.includes('__codexToolsTeardown'));
   assert.ok(source.includes('window.__codexToolsTeardown()'));
   assert.ok(!source.includes('renderKanbanDrawer'));
@@ -457,5 +579,49 @@ test('launcher respects autoInject=false and supports explicit restart takeover'
   assert.deepEqual(terminated, [400]);
   assert.equal(spawned.length, 1);
   assert.equal(res.attached, true);
+  launcher.stopWatcher();
+});
+
+test('launcher attaches independent CdpBridge instances to multiple app:// targets on the same port', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-multi-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const createdBridges = [];
+  class FakeBridge {
+    constructor(url) { this.url = url; this.connected = false; createdBridges.push(this); }
+    async connect() { this.connected = true; }
+    async pushState() {}
+    async pushActivity() {}
+    async pushStats() {}
+    async notify() {}
+    async close() { this.connected = false; }
+  }
+
+  const targets = [
+    { id: 'win-1', type: 'page', url: 'app://-/index.html', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' },
+    { id: 'win-2', type: 'page', url: 'app://-/index.html?window=2', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/2' },
+  ];
+  const launcher = createLauncher({
+    dataDir,
+    codexHome: dataDir,
+    trashDir: path.join(dataDir, 'trash'),
+    projectsStorePath: path.join(dataDir, 'p.json'),
+    getEnhance: async () => ({ autoInject: true }),
+    deps: {
+      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      listCdpTargets: async () => targets,
+      listCodexProcessPids: async () => new Set(),
+      findNormalCodexMainProcess: async () => null,
+      CdpBridge: FakeBridge,
+    },
+  });
+
+  await launcher.startWatcher();
+  await launcher.tickWatcher();
+  assert.equal(createdBridges.length, 2);
+  assert.deepEqual(createdBridges.map(b => b.url), targets.map(t => t.webSocketDebuggerUrl));
+  assert.equal(launcher.hasConnectedBridge(), true);
+
+  await launcher.stopInstance('default');
+  assert.equal(launcher.hasConnectedBridge(), false);
   launcher.stopWatcher();
 });
