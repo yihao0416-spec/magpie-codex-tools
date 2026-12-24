@@ -9,7 +9,6 @@ import {
   findNormalCodexMainProcess as defaultFindNormalCodexMainProcess,
   launchCodexOutOfProcess as defaultLaunchCodexOutOfProcess,
   listCdpTargets as defaultListCdpTargets,
-  listCodexProcessPids as defaultListCodexProcessPids,
   terminateProcessAndWait as defaultTerminateProcessAndWait,
 } from './cdp-client.mjs';
 import { mergeLiveActivity, readThreadActivity, resolveThreadContext } from './activity.mjs';
@@ -19,8 +18,6 @@ import { createSessionStatsReader } from './session-stats.mjs';
 const DEFAULT_PORT = 9229;
 const BASE_ISOLATED_PORT = 9331;
 const SAFE_INSTANCE_ID = /^[a-zA-Z0-9_-]+$/;
-const TAKEOVER_COOLDOWN_MS = 20_000;
-const FRESH_LAUNCH_MAX_AGE_MS = 25_000;
 
 async function readInstancesFile(filePath) {
   try {
@@ -119,7 +116,6 @@ export function createLauncher({
   void projectsStorePath;
   const findCodexExecutable = deps.findCodexExecutable ?? defaultFindCodexExecutable;
   const listCdpTargets = deps.listCdpTargets ?? defaultListCdpTargets;
-  const listCodexProcessPids = deps.listCodexProcessPids ?? defaultListCodexProcessPids;
   const findNormalCodexMainProcess = deps.findNormalCodexMainProcess ?? defaultFindNormalCodexMainProcess;
   const terminateProcessAndWait = deps.terminateProcessAndWait ?? defaultTerminateProcessAndWait;
   const launchCodex = deps.launchCodex ?? (deps.spawn
@@ -151,13 +147,10 @@ export function createLauncher({
   const lastOverviewKeys = new Map(); // bridgeKey -> serialized overview
   const procs = new Map(); // instanceId -> ChildProcess
 
-  // Auto-watcher state: pre-existing PIDs are snapshotted so live sessions are never killed.
-  let seenPids = new Set();
+  const startQueues = new Map(); // instanceId -> in-flight serialized start promise
   let watching = false;
   let watchTimer = null;
   let ticking = false;
-  let lastTakeoverAt = 0;
-  let lastTakeoverError = '';
   let activityTimer = null;
   let activityTickCount = 0;
 
@@ -373,7 +366,6 @@ export function createLauncher({
 
   function trackChild(id, child) {
     procs.set(id, child);
-    if (Number.isInteger(child?.pid) && child.pid > 0) seenPids.add(child.pid);
     child.once?.('exit', () => {
       if (procs.get(id) === child) procs.delete(id);
     });
@@ -386,69 +378,11 @@ export function createLauncher({
     if (ticking) return;
     ticking = true;
     try {
-      // 1. Always passively attach to ALL open CDP targets on port 9229 (including newly opened windows).
+      // Passive only: never terminate or relaunch a user's normal Codex process.
       const targets = await listCdpTargets(DEFAULT_PORT);
       if (targets.length > 0) {
         await attachCdp('default', DEFAULT_PORT).catch(() => {});
-        return;
       }
-      if (isInstanceConnected('default')) return;
-
-      // 2. Check auto-inject setting before inspecting processes.
-      const enhance = (await readCurrentSettings())?.enhance || {};
-      const currentPids = await listCodexProcessPids();
-
-      // Prune exited PIDs so closing and later reopening Codex triggers takeover.
-      for (const pid of [...seenPids]) {
-        if (!currentPids.has(pid)) seenPids.delete(pid);
-      }
-
-      if (enhance?.autoInject === false) {
-        for (const pid of currentPids) seenPids.add(pid);
-        return;
-      }
-
-      const newPids = [...currentPids].filter(pid => !seenPids.has(pid));
-      if (!newPids.length) return;
-
-      // Record immediately so we never re-trigger on the same launch attempt.
-      for (const pid of currentPids) seenPids.add(pid);
-      if (now() - lastTakeoverAt < TAKEOVER_COOLDOWN_MS) return;
-
-      const normal = await findNormalCodexMainProcess();
-      if (!normal) return;
-      // Safety guard: only take over genuinely fresh launches, never long-running chats.
-      if (normal.createdAtMs > 0 && (now() - normal.createdAtMs) > FRESH_LAUNCH_MAX_AGE_MS) return;
-
-      const exe = await findCodexExecutable();
-      if (!exe) return;
-
-      lastTakeoverAt = now();
-      lastTakeoverError = '';
-      await terminateProcessAndWait(normal.pid);
-      await seedCdpProfileIfEmpty(defaultUserDataDir);
-
-      const launched = await launchCodex({
-        exe,
-        args: [
-          `--user-data-dir=${defaultUserDataDir}`,
-          `--remote-debugging-port=${DEFAULT_PORT}`,
-          '--remote-allow-origins=*',
-        ],
-        envOverrides: null,
-      });
-      if (launched?.child) trackChild('default', launched.child);
-      if (Number.isInteger(launched?.pid) && launched.pid > 0) seenPids.add(launched.pid);
-
-      const bridge = await waitAndAttach('default', DEFAULT_PORT, attachTimeoutMs);
-      for (const pid of await listCodexProcessPids().catch(() => [])) seenPids.add(pid);
-      if (bridge) {
-        await bridge.notify?.('Codex 工具已自动注入');
-      } else {
-        lastTakeoverError = '未能连接调试端口 9229';
-      }
-    } catch (err) {
-      lastTakeoverError = err?.message || '自动注入失败';
     } finally {
       ticking = false;
     }
@@ -457,16 +391,7 @@ export function createLauncher({
   async function startWatcher() {
     if (watching) return;
     watching = true;
-    try {
-      seenPids = new Set(await listCodexProcessPids());
-    } catch {
-      seenPids = new Set();
-    }
-    // Immediate passive attach check if Codex is already listening on 9229.
-    const targets = await listCdpTargets(DEFAULT_PORT);
-    if (targets.length > 0) {
-      await attachCdp('default', DEFAULT_PORT).catch(() => {});
-    }
+    await tickWatcher();
     watchTimer = setInterval(() => { tickWatcher().catch(() => {}); }, watchIntervalMs);
     watchTimer.unref?.();
   }
@@ -493,7 +418,6 @@ export function createLauncher({
 
   async function status() {
     const exe = await findCodexExecutable();
-    const enhance = (await readCurrentSettings())?.enhance || {};
     const defs = await getAllInstanceDefs();
     const instances = await Promise.all(defs.map(async def => {
       const targets = await listCdpTargets(def.port);
@@ -515,20 +439,16 @@ export function createLauncher({
       };
     }));
     const defInst = instances.find(i => i.id === 'default');
-    const normalRunning = Boolean(
-      defInst && !defInst.connected && !defInst.cdpReady && (await findNormalCodexMainProcess()),
-    );
+    const normalRunning = Boolean(await findNormalCodexMainProcess());
     return {
       executable: exe,
       available: Boolean(exe),
-      autoInject: enhance?.autoInject !== false,
       normalRunning,
-      lastTakeoverError,
       instances,
     };
   }
 
-  async function startInstance(id = 'default', { restart = false } = {}) {
+  async function startInstanceOnce(id, { restart }) {
     const defs = await getAllInstanceDefs();
     const def = defs.find(d => d.id === id);
     if (!def) throw new Error('未找到指定实例。');
@@ -541,14 +461,26 @@ export function createLauncher({
     }
 
     if (def.builtin) {
-      const normal = await findNormalCodexMainProcess();
+      let normal = await findNormalCodexMainProcess();
       if (normal) {
         if (!restart) {
           throw new Error('检测到普通模式 Codex 正在运行，请点击「重启并注入」以启用 CDP 增强。');
         }
-        lastTakeoverAt = now();
-        lastTakeoverError = '';
-        await terminateProcessAndWait(normal.pid);
+        const stopped = new Set();
+        while (normal && stopped.size < 16) {
+          if (stopped.has(normal.pid)) {
+            throw new Error('普通模式 Codex 未能完全退出，请手动关闭后重试。');
+          }
+          stopped.add(normal.pid);
+          const terminated = await terminateProcessAndWait(normal.pid);
+          if (!terminated) {
+            throw new Error('无法关闭普通模式 Codex，请手动退出后重试。');
+          }
+          normal = await findNormalCodexMainProcess();
+        }
+        if (normal) {
+          throw new Error('检测到多个普通模式 Codex 实例，请手动关闭后重试。');
+        }
       }
     }
 
@@ -570,12 +502,19 @@ export function createLauncher({
 
     const launched = await launchCodex({ exe, args, envOverrides });
     if (launched?.child) trackChild(def.id, launched.child);
-    if (Number.isInteger(launched?.pid) && launched.pid > 0) seenPids.add(launched.pid);
 
     const bridge = await waitAndAttach(def.id, def.port, attachTimeoutMs);
-    for (const pid of await listCodexProcessPids().catch(() => [])) seenPids.add(pid);
     const st = await status();
     return { ...st, attached: Boolean(bridge) };
+  }
+
+  async function startInstance(id = 'default', { restart = false } = {}) {
+    const previous = startQueues.get(id) || Promise.resolve();
+    const current = previous.catch(() => {}).then(() => startInstanceOnce(id, { restart }));
+    startQueues.set(id, current);
+    return current.finally(() => {
+      if (startQueues.get(id) === current) startQueues.delete(id);
+    });
   }
 
   async function stopInstance(id = 'default') {

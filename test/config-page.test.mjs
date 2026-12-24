@@ -288,6 +288,8 @@ test('serves the redesigned six-tab application with a per-start marker', async 
   assert.match(html, /id="enhance-wallpaperEnabled"/);
   assert.match(html, /id="enhance-welcomeEnabled"/);
   assert.match(html, /id="enhance-splashEnabled"/);
+  assert.match(html, /插件不会在后台自动关闭或二次启动 Codex/);
+  assert.doesNotMatch(html, /enhance-autoInject/);
   assert.doesNotMatch(html, /id="tray"/);
   assert.doesNotMatch(html, /id="enhance-kanbanDrawer"/);
   assert.doesNotMatch(html, /id="effort-group"/);

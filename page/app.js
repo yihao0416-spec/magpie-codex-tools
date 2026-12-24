@@ -208,7 +208,6 @@
 
   function renderEnhanceFields(enhance) {
     if (!enhance) return;
-    el('enhance-autoInject').checked = enhance.autoInject !== false;
     el('enhance-requestStatus').checked = enhance.requestStatus !== false;
     el('enhance-topOverview').checked = enhance.topOverview !== false;
     el('enhance-theme').value = enhance.theme || 'default';
@@ -328,11 +327,13 @@
   /* ---------- Launcher & B5 & B4 & B1 ---------- */
   let defaultNeedsRestart = false;
   let defaultConnected = false;
+  let launcherStarting = false;
 
   function renderLauncher(data) {
     const meta = el('launch-meta');
     const launchBtn = el('launch-default');
     const def = (data.instances || []).find(i => i.id === 'default');
+    const cdpActive = Boolean(def?.connected || def?.cdpReady);
     defaultNeedsRestart = false;
     defaultConnected = Boolean(def?.connected);
     if (!data.available) {
@@ -341,24 +342,21 @@
     } else {
       launchBtn.disabled = false;
       if (def?.connected) {
-        meta.textContent = '主实例已注入（端口 ' + def.port + '），后续直接打开 Codex 也会自动生效。';
+        meta.textContent = '主实例已注入（端口 ' + def.port + '），点击可刷新注入状态。';
         launchBtn.textContent = '刷新注入';
       } else if (def?.running && def?.cdpReady) {
         meta.textContent = '检测到调试端口 ' + def.port + ' 已开启，点击可重新连接注入。';
         launchBtn.textContent = '连接并注入';
       } else if (data.normalRunning) {
         defaultNeedsRestart = true;
-        meta.textContent = '检测到已有普通模式 Codex 正在运行（为避免打断对话未自动重启），点击可重启并注入；之后再打开 Codex 会自动生效。';
+        meta.textContent = '检测到普通模式 Codex。插件不会自动重启它；点击此按钮才会关闭普通实例，再以增强模式重新打开。';
         launchBtn.textContent = '重启并注入';
-      } else if (data.autoInject !== false) {
-        meta.textContent = '已开启自动接管：直接像平时一样打开 Codex 即可自动注入生效，无需手动点启动。';
-        launchBtn.textContent = '立即启动 Codex';
       } else {
-        meta.textContent = '自动注入已关闭，可手动点击启动或打开上方开关。';
+        meta.textContent = '点击后会以增强模式启动 Codex；请避免同时再从系统入口打开一份，以免出现两个独立窗口。';
         launchBtn.textContent = '立即启动 Codex';
       }
-      if (data.lastTakeoverError && !def?.connected) {
-        meta.textContent += '（上次自动接管提示：' + data.lastTakeoverError + '）';
+      if (cdpActive && data.normalRunning) {
+        meta.textContent += ' 同时检测到普通模式 Codex：两个窗口使用不同配置，请关闭不需要的一个。';
       }
     }
 
@@ -426,6 +424,8 @@
   }
 
   async function startInstance(id, { restart = false } = {}) {
+    if (launcherStarting) return;
+    launcherStarting = true;
     showError('');
     setStatusChip('启动中…', 'busy');
     try {
@@ -439,6 +439,8 @@
     } catch (err) {
       showError(err.message);
       setStatusChip('启动失败', 'err');
+    } finally {
+      launcherStarting = false;
     }
   }
 
@@ -457,15 +459,12 @@
   function enhanceSavedToast(connectedText) {
     return defaultConnected
       ? connectedText
-      : '已保存，当前 Codex 尚未注入，请先点上方「重启并注入」或重开 Codex';
+      : '已保存，当前 Codex 尚未注入，请先点上方「重启并注入」或「立即启动 Codex」';
   }
 
-  for (const key of ['autoInject', 'requestStatus', 'topOverview', 'wallpaperEnabled', 'welcomeEnabled', 'splashEnabled']) {
+  for (const key of ['requestStatus', 'topOverview', 'wallpaperEnabled', 'welcomeEnabled', 'splashEnabled']) {
     el('enhance-' + key).addEventListener('change', e => {
-      const msg = key === 'autoInject'
-        ? (e.target.checked ? '已开启打开 Codex 自动注入' : '已关闭自动注入')
-        : enhanceSavedToast('已保存并热更新');
-      saveEnhancePatch({ [key]: e.target.checked }, msg);
+      saveEnhancePatch({ [key]: e.target.checked }, enhanceSavedToast('已保存并热更新'));
     });
   }
   el('enhance-wallpaperOpacity').addEventListener('input', e => {

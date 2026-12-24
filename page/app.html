@@ -6,7 +6,7 @@
   <meta name="magpie-page-token" content="__MAGPIE_PAGE_TOKEN__">
   <title>Codex 工具</title>
   <link rel="stylesheet" href="app.css?v=0.7.6">
-  <script src="app.js?v=0.7.5" defer></script>
+  <script src="app.js?v=0.7.6" defer></script>
 </head>
 <body>
   <div class="shell">
@@ -132,13 +132,12 @@
           </div>
         </div>
         <div class="group" style="margin-top: 10px;">
-          <label class="row row-compact">
+          <div class="row row-compact">
             <span class="row-copy">
-              <strong>打开 Codex 时自动注入</strong>
-              <small>只要 Magpie 在运行，平时直接打开 Codex 就会自动接管并生效（不会打断启动前已打开的对话）</small>
+              <strong>启动行为</strong>
+              <small>插件不会在后台自动关闭或二次启动 Codex；只有点击上方启动按钮时，才会明确执行增强启动或重启接管。</small>
             </span>
-            <input id="enhance-autoInject" type="checkbox" role="switch" aria-label="打开 Codex 时自动注入">
-          </label>
+          </div>
         </div>
 
         <div class="section-head">

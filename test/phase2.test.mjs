@@ -480,23 +480,18 @@ test('page-service authenticates and serves Phase 2 routes end-to-end', async t 
   assert.equal(taskRes.projects[0].tasks[0].title, '上线检查');
 });
 
-test('launcher auto-watcher protects pre-existing PIDs and takes over fresh launches once', async t => {
+test('launcher watcher is passive and status reports concurrent normal Codex', async t => {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-watch-'));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
-  let clock = 1_000_000;
-  let autoInject = true;
-  let pids = new Set([100]);
   let cdpOpen = false;
-  let normalProc = { pid: 100, createdAtMs: clock - 600_000 };
+  let normalProc = { pid: 100, createdAtMs: 1_000_000 };
   const terminated = [];
   const spawned = [];
-  const notified = [];
 
   class FakeBridge {
     constructor(url) { this.url = url; this.connected = false; }
     async connect() { this.connected = true; }
     async pushState() {}
-    async notify(msg) { notified.push(msg); }
     async close() { this.connected = false; }
   }
 
@@ -505,56 +500,53 @@ test('launcher auto-watcher protects pre-existing PIDs and takes over fresh laun
     codexHome: dataDir,
     trashDir: path.join(dataDir, 'trash'),
     projectsStorePath: path.join(dataDir, 'p.json'),
-    getEnhance: async () => ({ autoInject }),
+    getSettings: async () => ({
+      usage: false,
+      cache: false,
+      context: false,
+      metrics: false,
+      hotkey: false,
+      enhance: { requestStatus: false, topOverview: false },
+    }),
     deps: {
-      now: () => clock,
       attachTimeoutMs: 500,
       findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
       listCdpTargets: async () => (cdpOpen ? [{ type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' }] : []),
-      listCodexProcessPids: async () => new Set(pids),
       findNormalCodexMainProcess: async () => normalProc,
-      terminateProcessAndWait: async pid => { terminated.push(pid); pids.delete(pid); normalProc = null; return true; },
-      spawn: (exe, args) => {
-        spawned.push({ exe, args });
-        cdpOpen = true;
-        pids.add(300);
-        return { pid: 300, once() {}, on() {}, kill() {} };
-      },
+      terminateProcessAndWait: async pid => { terminated.push(pid); normalProc = null; return true; },
+      launchCodex: async opts => { spawned.push(opts); return { pid: 300 }; },
       CdpBridge: FakeBridge,
     },
   });
 
-  // Pre-existing PID 100 must NOT be killed on startup or ticks.
+  // Pre-existing and freshly launched normal Codex processes must never be killed or relaunched.
   await launcher.startWatcher();
+  await launcher.tickWatcher();
+  normalProc = { pid: 200, createdAtMs: Date.now() };
+  await launcher.tickWatcher();
   await launcher.tickWatcher();
   assert.deepEqual(terminated, []);
   assert.deepEqual(spawned, []);
+  assert.equal((await launcher.status()).normalRunning, true);
 
-  // Simulate user closing Codex and launching a fresh non-CDP instance (PID 200).
-  pids = new Set([200]);
-  normalProc = { pid: 200, createdAtMs: clock - 1000 };
+  // A CDP instance may attach passively, while the separate normal instance is still reported.
+  cdpOpen = true;
   await launcher.tickWatcher();
-  assert.deepEqual(terminated, [200]);
-  assert.equal(spawned.length, 1);
-  assert.ok(spawned[0].args.some(a => a.startsWith('--user-data-dir=')));
-  assert.ok(spawned[0].args.includes('--remote-debugging-port=9229'));
-  assert.ok(spawned[0].args.includes('--remote-allow-origins=*'));
-  assert.equal(notified[0], 'Codex 工具已自动注入');
-
-  // Subsequent ticks must not loop or respawn.
-  await launcher.tickWatcher();
-  assert.equal(terminated.length, 1);
-  assert.equal(spawned.length, 1);
+  const st = await launcher.status();
+  assert.equal(st.instances.find(i => i.id === 'default').connected, true);
+  assert.equal(st.normalRunning, true);
+  assert.deepEqual(terminated, []);
+  assert.deepEqual(spawned, []);
   launcher.stopWatcher();
 });
 
-test('launcher respects autoInject=false and supports explicit restart takeover', async t => {
+test('launcher explicit restart closes every normal instance and launches once', async t => {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-restart-'));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
-  let clock = 2_000_000;
-  let pids = new Set();
+  await mkdir(path.join(dataDir, 'codex-cdp-profile'), { recursive: true });
+  await writeFile(path.join(dataDir, 'codex-cdp-profile', 'Local State'), '{}', 'utf8');
   let cdpOpen = false;
-  let normalProc = null;
+  let normals = [];
   const terminated = [];
   const spawned = [];
 
@@ -562,7 +554,6 @@ test('launcher respects autoInject=false and supports explicit restart takeover'
     constructor() { this.connected = false; }
     async connect() { this.connected = true; }
     async pushState() {}
-    async notify() {}
     async close() { this.connected = false; }
   }
 
@@ -571,32 +562,130 @@ test('launcher respects autoInject=false and supports explicit restart takeover'
     codexHome: dataDir,
     trashDir: path.join(dataDir, 'trash'),
     projectsStorePath: path.join(dataDir, 'p.json'),
-    getEnhance: async () => ({ autoInject: false }),
+    getSettings: async () => ({
+      usage: false,
+      cache: false,
+      context: false,
+      metrics: false,
+      hotkey: false,
+      enhance: { requestStatus: false, topOverview: false },
+    }),
     deps: {
-      now: () => clock,
       attachTimeoutMs: 500,
       findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
       listCdpTargets: async () => (cdpOpen ? [{ type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' }] : []),
-      listCodexProcessPids: async () => new Set(pids),
-      findNormalCodexMainProcess: async () => normalProc,
-      terminateProcessAndWait: async pid => { terminated.push(pid); pids.delete(pid); normalProc = null; return true; },
-      spawn: (exe, args) => { spawned.push({ exe, args }); cdpOpen = true; pids.add(500); return { pid: 500, once() {}, on() {}, kill() {} }; },
+      findNormalCodexMainProcess: async () => normals[0] || null,
+      terminateProcessAndWait: async pid => {
+        terminated.push(pid);
+        normals = normals.filter(item => item.pid !== pid);
+        return true;
+      },
+      launchCodex: async opts => {
+        spawned.push(opts);
+        cdpOpen = true;
+        return { method: 'mock', pid: 500 };
+      },
       CdpBridge: FakeBridge,
     },
   });
 
   await launcher.startWatcher();
-  pids = new Set([400]);
-  normalProc = { pid: 400, createdAtMs: clock - 500 };
+  normals = [
+    { pid: 400, createdAtMs: Date.now() - 1000 },
+    { pid: 401, createdAtMs: Date.now() - 900 },
+  ];
   await launcher.tickWatcher();
   assert.deepEqual(terminated, []);
   assert.deepEqual(spawned, []);
 
   await assert.rejects(launcher.startInstance('default', { restart: false }), /重启并注入/);
   const res = await launcher.startInstance('default', { restart: true });
-  assert.deepEqual(terminated, [400]);
+  assert.deepEqual(terminated, [400, 401]);
   assert.equal(spawned.length, 1);
+  assert.ok(spawned[0].args.some(a => a.startsWith('--user-data-dir=')));
+  assert.ok(spawned[0].args.includes('--remote-debugging-port=9229'));
+  assert.ok(spawned[0].args.includes('--remote-allow-origins=*'));
   assert.equal(res.attached, true);
+  assert.equal(res.normalRunning, false);
+
+  // Subsequent start requests only refresh the existing CDP bridge.
+  const refreshed = await launcher.startInstance('default', { restart: true });
+  assert.equal(refreshed.attached, true);
+  assert.equal(refreshed.refreshed, true);
+  assert.deepEqual(terminated, [400, 401]);
+  assert.equal(spawned.length, 1);
+  launcher.stopWatcher();
+});
+
+test('launcher serializes concurrent start requests for one instance', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-serialized-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  await mkdir(path.join(dataDir, 'codex-cdp-profile'), { recursive: true });
+  await writeFile(path.join(dataDir, 'codex-cdp-profile', 'Local State'), '{}', 'utf8');
+  let cdpOpen = false;
+  let normals = [{ pid: 410, createdAtMs: Date.now() - 500 }];
+  const terminated = [];
+  const spawned = [];
+  const bridgeInstances = [];
+
+  class FakeBridge {
+    constructor() {
+      this.connected = false;
+      this.connectCalls = 0;
+      this.reinjectCalls = 0;
+      bridgeInstances.push(this);
+    }
+    async connect() { this.connected = true; this.connectCalls += 1; }
+    async reinject() { this.reinjectCalls += 1; }
+    async pushState() {}
+    async close() { this.connected = false; }
+  }
+
+  const launcher = createLauncher({
+    dataDir,
+    codexHome: dataDir,
+    trashDir: path.join(dataDir, 'trash'),
+    projectsStorePath: path.join(dataDir, 'p.json'),
+    getSettings: async () => ({
+      usage: false,
+      cache: false,
+      context: false,
+      metrics: false,
+      hotkey: false,
+      enhance: { requestStatus: false, topOverview: false },
+    }),
+    deps: {
+      attachTimeoutMs: 500,
+      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      listCdpTargets: async () => (cdpOpen ? [{ id: 'w1', type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' }] : []),
+      findNormalCodexMainProcess: async () => normals[0] || null,
+      terminateProcessAndWait: async pid => {
+        terminated.push(pid);
+        normals = normals.filter(item => item.pid !== pid);
+        return true;
+      },
+      launchCodex: async opts => {
+        spawned.push(opts);
+        await new Promise(resolve => setTimeout(resolve, 40));
+        cdpOpen = true;
+        return { method: 'mock', pid: 600 };
+      },
+      CdpBridge: FakeBridge,
+    },
+  });
+
+  const [first, second] = await Promise.all([
+    launcher.startInstance('default', { restart: true }),
+    launcher.startInstance('default', { restart: true }),
+  ]);
+  assert.equal(first.attached, true);
+  assert.equal(second.attached, true);
+  assert.equal(second.refreshed, true);
+  assert.deepEqual(terminated, [410]);
+  assert.equal(spawned.length, 1);
+  assert.equal(bridgeInstances.length, 1);
+  assert.equal(bridgeInstances[0].connectCalls, 1);
+  assert.equal(bridgeInstances[0].reinjectCalls, 1);
   launcher.stopWatcher();
 });
 
