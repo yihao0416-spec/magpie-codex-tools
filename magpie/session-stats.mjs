@@ -42,6 +42,7 @@ function createAccumulator() {
     cachedReadTokens: null,
     outputTokens: null,
     reasoningOutputTokens: null,
+    lastStepTotalTokens: null,
     contextUsedTokens: null,
     contextInputTokens: null,
     contextWindowTokens: null,
@@ -156,11 +157,18 @@ function processLine(acc, rawLine) {
       acc.genStartMs = null;
       acc.recordedTtftForStep = false;
     } else if (pType === 'token_count' && payload.info && typeof payload.info === 'object') {
-      acc.steps += 1;
       const info = payload.info;
       const total = info.total_token_usage;
+      const nextTotal = total && typeof total === 'object' ? safeCount(total, 'total_tokens') : null;
+      const isDuplicateStep = nextTotal !== null &&
+        acc.lastStepTotalTokens !== null &&
+        nextTotal === acc.lastStepTotalTokens;
+      if (!isDuplicateStep) {
+        acc.steps += 1;
+        if (nextTotal !== null) acc.lastStepTotalTokens = nextTotal;
+      }
       if (total && typeof total === 'object') {
-        acc.totalTokens = safeCount(total, 'total_tokens');
+        acc.totalTokens = nextTotal;
         acc.inputTokens = safeCount(total, 'input_tokens');
         acc.cachedReadTokens = safeCount(total, 'cached_input_tokens');
         acc.outputTokens = safeCount(total, 'output_tokens');
@@ -172,7 +180,7 @@ function processLine(acc, rawLine) {
         acc.contextUsedTokens = safeCount(last, 'total_tokens');
         acc.contextInputTokens = safeCount(last, 'input_tokens');
         acc.contextWindowTokens = safeCount(info, 'model_context_window');
-        if (!acc.sawUsageRecord) {
+        if (!acc.sawUsageRecord && !isDuplicateStep) {
           recordSpeedSample(acc, safeCount(last, 'output_tokens'), tsMs);
         }
       }
@@ -306,8 +314,11 @@ export function createSessionStatsReader({ codexHome } = {}) {
   let lastMtimeMs = 0;
   let carry = Buffer.alloc(0);
   let acc = createAccumulator();
+  let pending = Promise.resolve();
+  let resetVersion = 0;
 
   function resetState() {
+    resetVersion += 1;
     offset = 0;
     lastSize = -1;
     lastMtimeMs = 0;
@@ -389,37 +400,47 @@ export function createSessionStatsReader({ codexHome } = {}) {
     }
   }
 
-  return {
-    async read(title, relayBreakdown = null) {
-      const clean = typeof title === 'string' ? title.trim() : '';
-      if (!clean) return null;
-      const now = Date.now();
-      if (clean !== previousTitle || now >= nextLookupAt) {
-        const match = await findRolloutPath(clean);
-        if (match !== file || clean !== previousTitle) {
-          resetState();
-        }
-        previousTitle = clean;
-        file = match;
-        nextLookupAt = now + LOOKUP_TTL_MS;
-      }
-      if (!file) return null;
-
-      let info;
-      try { info = await stat(file); }
-      catch { return null; }
-      if (!info.isFile()) return null;
-
-      if (info.size < offset) {
+  async function readImpl(title, relayBreakdown = null) {
+    const clean = typeof title === 'string' ? title.trim() : '';
+    if (!clean) return null;
+    const version = resetVersion;
+    const now = Date.now();
+    if (clean !== previousTitle || now >= nextLookupAt) {
+      const match = await findRolloutPath(clean);
+      if (version !== resetVersion) return null;
+      if (match !== file || clean !== previousTitle) {
         resetState();
-      } else if (info.size === lastSize && info.mtimeMs === lastMtimeMs) {
-        return buildStats(acc, relayBreakdown);
       }
+      previousTitle = clean;
+      file = match;
+      nextLookupAt = now + LOOKUP_TTL_MS;
+    }
+    if (!file) return null;
 
-      await ingestDelta(file, info.size);
-      lastSize = info.size;
-      lastMtimeMs = info.mtimeMs;
+    let info;
+    try { info = await stat(file); }
+    catch { return null; }
+    if (!info.isFile()) return null;
+
+    if (info.size < offset) {
+      resetState();
+    } else if (info.size === lastSize && info.mtimeMs === lastMtimeMs) {
       return buildStats(acc, relayBreakdown);
+    }
+
+    const readVersion = resetVersion;
+    await ingestDelta(file, info.size);
+    if (readVersion !== resetVersion) return null;
+    lastSize = info.size;
+    lastMtimeMs = info.mtimeMs;
+    return buildStats(acc, relayBreakdown);
+  }
+
+  return {
+    read(title, relayBreakdown = null) {
+      const run = pending.then(() => readImpl(title, relayBreakdown));
+      pending = run.catch(() => {});
+      return run;
     },
     reset: resetState,
   };

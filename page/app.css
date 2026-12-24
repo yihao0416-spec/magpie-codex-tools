@@ -469,6 +469,7 @@ input[type=checkbox]:not([role=switch]) {
 .range-input { width: 180px; accent-color: var(--accent); cursor: pointer; }
 
 /* Bottom Undo Toast */
+[hidden] { display: none !important; }
 .toast {
   position: fixed;
   left: 50%;

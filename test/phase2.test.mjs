@@ -903,3 +903,39 @@ test('launcher startInstance reinjects existing connected bridges and reports re
   await launcher.stopInstance('default');
   launcher.stopWatcher();
 });
+
+test('session-stats serializes concurrent reads and deduplicates repeated token_count heartbeats', async t => {
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-stats-race-'));
+  t.after(() => rm(codexHome, { recursive: true, force: true }));
+  const sessDir = path.join(codexHome, 'sessions', '2026');
+  await mkdir(sessDir, { recursive: true });
+  const rollout = path.join(sessDir, 's.jsonl');
+  const lines = [
+    JSON.stringify({ timestamp: '2026-12-24T01:00:00.000Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec' } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:05.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', output: 'ok' } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:10.000Z', type: 'event_msg', payload: { type: 'token_count', info: { model_context_window: 100000, last_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 100, total_tokens: 1100 }, total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 100, total_tokens: 1100 } } } }),
+    // Duplicate heartbeat with identical total_tokens must not increment steps.
+    JSON.stringify({ timestamp: '2026-12-24T01:00:11.000Z', type: 'event_msg', payload: { type: 'token_count', info: { model_context_window: 100000, last_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 100, total_tokens: 1100 }, total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 100, total_tokens: 1100 } } } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:15.000Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ timestamp: '2026-12-24T01:00:25.000Z', type: 'event_msg', payload: { type: 'token_count', info: { model_context_window: 100000, last_token_usage: { input_tokens: 2000, cached_input_tokens: 1600, output_tokens: 200, total_tokens: 2200 }, total_token_usage: { input_tokens: 3000, cached_input_tokens: 2400, output_tokens: 300, total_tokens: 3300 } } } }),
+  ];
+  await writeFile(rollout, lines.join('\n') + '\n', 'utf8');
+  makeDb(codexHome, [
+    { id: 's-race', rollout_path: rollout, created_at: 1, updated_at: 2, cwd: 'E:\\w', title: 'Race Title', name: 'Race Title', model: 'm', tokens_used: 3300, archived: 0, is_pinned: 0 },
+  ]);
+
+  const reader = createSessionStatsReader({ codexHome });
+  const results = await Promise.all([
+    reader.read('Race Title'),
+    reader.read('Race Title'),
+    reader.read('Race Title'),
+  ]);
+  for (const res of results) {
+    assert.equal(res.turns, 2);
+    assert.equal(res.steps, 2);
+    assert.equal(res.totalTokens, 3300);
+    assert.equal(res.toolTimeSec, 3);
+    assert.equal(res.modelTimeSec, 15);
+  }
+});

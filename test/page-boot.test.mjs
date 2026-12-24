@@ -44,32 +44,23 @@ test('reports a failed bridge handshake without racing to an unproxied URL', asy
   assert.match(status.textContent, /Magpie 页面桥接暂不可用/);
 });
 
-test('waits for /health retries during plugin restart before redirecting', async () => {
+test('navigates immediately after bridge ready without calling fetch inside sandboxed controls.html', async () => {
   const redirects = [];
-  const fetched = [];
-  let attempts = 0;
+  let fetchCalled = false;
   const status = { textContent: '' };
   const context = {
     document: { getElementById: () => status },
     window: { magpie: { ready: Promise.resolve({ dark: true }), service: 'http://127.0.0.1:43177/' } },
     location: { replace: (url) => redirects.push(url) },
     URL,
-    setTimeout: (fn) => { queueMicrotask(fn); return 0; },
-    fetch: async (url) => {
-      fetched.push(url);
-      attempts += 1;
-      if (attempts < 3) throw new Error('ECONNREFUSED');
-      return { ok: true };
+    fetch: async () => {
+      fetchCalled = true;
+      throw new Error('CSP blocked');
     },
   };
 
   vm.runInNewContext(bootScript, context);
-  await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.equal(attempts, 3);
-  assert.deepEqual(fetched, [
-    'http://127.0.0.1:43177/health',
-    'http://127.0.0.1:43177/health',
-    'http://127.0.0.1:43177/health',
-  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fetchCalled, false);
   assert.deepEqual(redirects, ['http://127.0.0.1:43177/app.html?theme=dark']);
 });
