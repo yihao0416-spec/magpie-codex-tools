@@ -19,7 +19,7 @@ import { clearAsset, getAssetFlags, readAssetDataUrl, saveAsset } from '../magpi
 import { createSessionStatsReader, parseSessionJsonl } from '../magpie/session-stats.mjs';
 import { addTask, deleteTask, listProjects, updateTask, upsertProject } from '../magpie/projects.mjs';
 import { createLauncher } from '../magpie/launcher.mjs';
-import { getRuntimeSource } from '../magpie/cdp-client.mjs';
+import { buildExplorerLaunchScript, buildWmiLaunchScript, getRuntimeSource, quoteWinArg } from '../magpie/cdp-client.mjs';
 import { createControls } from '../magpie/controls.mjs';
 import { settingsPathFor } from '../magpie/config.mjs';
 import { createPageServiceHandler } from '../magpie/page-service.mjs';
@@ -623,5 +623,88 @@ test('launcher attaches independent CdpBridge instances to multiple app:// targe
 
   await launcher.stopInstance('default');
   assert.equal(launcher.hasConnectedBridge(), false);
+  launcher.stopWatcher();
+});
+
+test('out-of-process launch script builders escape paths, args, and CODEX_HOME safely', () => {
+  assert.equal(quoteWinArg('plain'), 'plain');
+  assert.equal(quoteWinArg('--user-data-dir=C:\\Program Files\\My App'), '"--user-data-dir=C:\\Program Files\\My App"');
+  assert.equal(quoteWinArg("O'Brien's dir"), '"O\'Brien\'s dir"');
+
+  const explorerScript = buildExplorerLaunchScript({
+    exe: "C:\\Program Files\\OpenAI\\ChatGPT.exe",
+    args: ["--user-data-dir=C:\\Users\\O'Brien\\profile", '--remote-debugging-port=9229'],
+  });
+  assert.match(explorerScript, /FindWindowSW\(0, \$null, 8/);
+  assert.match(explorerScript, /ShellExecute/);
+  assert.match(explorerScript, /O''Brien/);
+
+  const wmiScript = buildWmiLaunchScript({
+    exe: 'C:\\Codex\\ChatGPT.exe',
+    args: ['--remote-debugging-port=9331'],
+    envOverrides: { CODEX_HOME: "C:\\Users\\O'Brien\\codex-home" },
+  });
+  assert.match(wmiScript, /Win32_Process/);
+  assert.match(wmiScript, /EnvironmentVariables/);
+  assert.match(wmiScript, /CODEX_HOME/);
+  assert.match(wmiScript, /O''Brien/);
+});
+
+test('launcher uses launchCodex with envOverrides only for isolated instances and stopInstance never kills', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-oop-'));
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-oophome-'));
+  t.after(() => Promise.all([
+    rm(dataDir, { recursive: true, force: true }),
+    rm(codexHome, { recursive: true, force: true }),
+  ]));
+  const calls = [];
+  let killCount = 0;
+  let cdpPortOpen = 0;
+
+  class FakeBridge {
+    constructor() { this.connected = false; }
+    async connect() { this.connected = true; }
+    async pushState() {}
+    async pushActivity() {}
+    async pushStats() {}
+    async notify() {}
+    async close() { this.connected = false; }
+  }
+
+  const launcher = createLauncher({
+    dataDir,
+    codexHome,
+    trashDir: path.join(dataDir, 'trash'),
+    projectsStorePath: path.join(dataDir, 'p.json'),
+    getEnhance: async () => ({ autoInject: false }),
+    deps: {
+      attachTimeoutMs: 500,
+      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      listCdpTargets: async port => (port === cdpPortOpen ? [{ id: 'w1', type: 'page', url: 'app://-/index.html', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/page/1` }] : []),
+      listCodexProcessPids: async () => new Set(),
+      findNormalCodexMainProcess: async () => null,
+      launchCodex: async opts => {
+        calls.push(opts);
+        const portArg = opts.args.find(a => a.startsWith('--remote-debugging-port='));
+        cdpPortOpen = Number(portArg.split('=')[1]);
+        return { method: 'mock', pid: 1234, child: { pid: 1234, once() {}, on() {}, kill() { killCount += 1; } } };
+      },
+      CdpBridge: FakeBridge,
+    },
+  });
+
+  await launcher.startInstance('default');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].envOverrides, null);
+  await launcher.stopInstance('default');
+  assert.equal(killCount, 0);
+
+  const created = await launcher.createInstance({ name: 'Iso', model: 'gpt-5' });
+  const custom = created.instances.find(i => !i.builtin);
+  await launcher.startInstance(custom.id);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].envOverrides?.CODEX_HOME);
+  await launcher.stopInstance(custom.id);
+  assert.equal(killCount, 0);
   launcher.stopWatcher();
 });

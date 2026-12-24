@@ -1,4 +1,3 @@
-import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -8,6 +7,7 @@ import {
   CdpBridge as DefaultCdpBridge,
   findCodexExecutable as defaultFindCodexExecutable,
   findNormalCodexMainProcess as defaultFindNormalCodexMainProcess,
+  launchCodexOutOfProcess as defaultLaunchCodexOutOfProcess,
   listCdpTargets as defaultListCdpTargets,
   listCodexProcessPids as defaultListCodexProcessPids,
   terminateProcessAndWait as defaultTerminateProcessAndWait,
@@ -121,7 +121,18 @@ export function createLauncher({
   const listCodexProcessPids = deps.listCodexProcessPids ?? defaultListCodexProcessPids;
   const findNormalCodexMainProcess = deps.findNormalCodexMainProcess ?? defaultFindNormalCodexMainProcess;
   const terminateProcessAndWait = deps.terminateProcessAndWait ?? defaultTerminateProcessAndWait;
-  const spawn = deps.spawn ?? nodeSpawn;
+  const launchCodex = deps.launchCodex ?? (deps.spawn
+    ? async ({ exe, args, envOverrides }) => {
+        const child = deps.spawn(exe, args, {
+          env: { ...process.env, ...(envOverrides || {}) },
+          detached: true,
+          windowsHide: false,
+          stdio: 'ignore',
+        });
+        child?.unref?.();
+        return { method: 'spawn', pid: Number(child?.pid) || 0, child };
+      }
+    : defaultLaunchCodexOutOfProcess);
   const CdpBridge = deps.CdpBridge ?? DefaultCdpBridge;
   const now = deps.now ?? (() => Date.now());
   const watchIntervalMs = deps.watchIntervalMs ?? 2500;
@@ -388,19 +399,20 @@ export function createLauncher({
       await terminateProcessAndWait(normal.pid);
       await seedCdpProfileIfEmpty(defaultUserDataDir);
 
-      const child = spawn(exe, [
-        `--user-data-dir=${defaultUserDataDir}`,
-        `--remote-debugging-port=${DEFAULT_PORT}`,
-        '--remote-allow-origins=*',
-      ], {
-        env: { ...process.env },
-        detached: false,
-        windowsHide: false,
-        stdio: 'ignore',
+      const launched = await launchCodex({
+        exe,
+        args: [
+          `--user-data-dir=${defaultUserDataDir}`,
+          `--remote-debugging-port=${DEFAULT_PORT}`,
+          '--remote-allow-origins=*',
+        ],
+        envOverrides: null,
       });
-      trackChild('default', child);
+      if (launched?.child) trackChild('default', launched.child);
+      if (Number.isInteger(launched?.pid) && launched.pid > 0) seenPids.add(launched.pid);
 
       const bridge = await waitAndAttach('default', DEFAULT_PORT, attachTimeoutMs);
+      for (const pid of await listCodexProcessPids().catch(() => [])) seenPids.add(pid);
       if (bridge) {
         await bridge.notify?.('Codex 工具已自动注入');
       } else {
@@ -518,23 +530,20 @@ export function createLauncher({
       `--remote-debugging-port=${def.port}`,
       '--remote-allow-origins=*',
     ];
-    const env = { ...process.env };
+    let envOverrides = null;
     if (!def.builtin) {
       await prepareIsolatedConfig({ instance: def, baseCodexHome: home() });
-      env.CODEX_HOME = def.codexHome;
+      envOverrides = { CODEX_HOME: def.codexHome };
     } else {
       await seedCdpProfileIfEmpty(def.userDataDir);
     }
 
-    const child = spawn(exe, args, {
-      env,
-      detached: false,
-      windowsHide: false,
-      stdio: 'ignore',
-    });
-    trackChild(def.id, child);
+    const launched = await launchCodex({ exe, args, envOverrides });
+    if (launched?.child) trackChild(def.id, launched.child);
+    if (Number.isInteger(launched?.pid) && launched.pid > 0) seenPids.add(launched.pid);
 
     const bridge = await waitAndAttach(def.id, def.port, attachTimeoutMs);
+    for (const pid of await listCodexProcessPids().catch(() => [])) seenPids.add(pid);
     const st = await status();
     return { ...st, attached: Boolean(bridge) };
   }
@@ -547,11 +556,7 @@ export function createLauncher({
       cleanupBridge(key);
     }
     if (matching.length) syncActivityTimer();
-    const proc = procs.get(id);
-    if (proc) {
-      try { proc.kill(); } catch {}
-      procs.delete(id);
-    }
+    procs.delete(id);
     return status();
   }
 

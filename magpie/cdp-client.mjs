@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -136,6 +136,111 @@ export async function terminateProcessAndWait(pid, timeoutMs = 4500) {
     await new Promise(r => setTimeout(r, 150));
   }
   return !(await listCodexProcessPids()).has(pid);
+}
+
+export function quoteWinArg(arg) {
+  const s = String(arg ?? '');
+  if (!s.length) return '""';
+  if (!/[\s"]/.test(s)) return s;
+  let out = '"';
+  let bs = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      bs += 1;
+    } else if (ch === '"') {
+      out += '\\'.repeat(bs * 2 + 1) + '"';
+      bs = 0;
+    } else {
+      out += '\\'.repeat(bs) + ch;
+      bs = 0;
+    }
+  }
+  out += '\\'.repeat(bs * 2) + '"';
+  return out;
+}
+
+export function psSingleQuote(value) {
+  return "'" + String(value ?? '').replace(/'/g, "''") + "'";
+}
+
+export function buildExplorerLaunchScript({ exe, args = [], cwd = '' } = {}) {
+  const argsStr = args.map(quoteWinArg).join(' ');
+  const workDir = cwd || path.dirname(String(exe || ''));
+  return [
+    '$ErrorActionPreference = "Stop"',
+    '$sw = New-Object -ComObject Shell.Application',
+    '$hwnd = 0',
+    '$desktop = $sw.Windows().FindWindowSW(0, $null, 8, [ref]$hwnd, 1)',
+    'if (-not $desktop -or -not $desktop.Document -or -not $desktop.Document.Application) { throw "Explorer desktop COM unavailable" }',
+    `$desktop.Document.Application.ShellExecute(${psSingleQuote(exe)}, ${psSingleQuote(argsStr)}, ${psSingleQuote(workDir)}, 'open', 1)`,
+  ].join('\n');
+}
+
+export function buildWmiLaunchScript({ exe, args = [], cwd = '', envOverrides = null } = {}) {
+  const commandLine = [quoteWinArg(exe), ...args.map(quoteWinArg)].join(' ');
+  const workDir = cwd || path.dirname(String(exe || ''));
+  const entries = envOverrides && typeof envOverrides === 'object'
+    ? Object.entries(envOverrides).filter(([k, v]) => typeof k === 'string' && k && v !== undefined && v !== null)
+    : [];
+  const lines = [
+    '$ErrorActionPreference = "Stop"',
+    `$params = @{ CommandLine = ${psSingleQuote(commandLine)}; CurrentDirectory = ${psSingleQuote(workDir)} }`,
+  ];
+  if (entries.length > 0) {
+    lines.push('$envMap = New-Object System.Collections.Hashtable([System.StringComparer]::OrdinalIgnoreCase)');
+    lines.push('Get-ChildItem Env: | ForEach-Object { $envMap[$_.Name] = $_.Value }');
+    for (const [k, v] of entries) {
+      lines.push(`$envMap[${psSingleQuote(k)}] = ${psSingleQuote(String(v))}`);
+    }
+    lines.push('$envList = [string[]]@($envMap.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })');
+    lines.push('$startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]1; EnvironmentVariables = $envList } -ClientOnly');
+  } else {
+    lines.push('$startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]1 } -ClientOnly');
+  }
+  lines.push('$params.ProcessStartupInformation = $startup');
+  lines.push('$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $params');
+  lines.push('if ($res.ReturnValue -ne 0) { throw ("WMI Create failed: " + $res.ReturnValue) }');
+  lines.push('Write-Output $res.ProcessId');
+  return lines.join('\n');
+}
+
+// Launch Codex outside magpie-bun.exe's Windows Job Object so Magpie restarts,
+// updates, and plugin reloads never kill active Codex sessions.
+export async function launchCodexOutOfProcess({ exe, args = [], cwd = '', envOverrides = null } = {}) {
+  const workDir = cwd || path.dirname(String(exe || ''));
+  const hasEnv = Boolean(envOverrides && typeof envOverrides === 'object' && Object.keys(envOverrides).length > 0);
+  if (process.platform === 'win32') {
+    if (!hasEnv) {
+      try {
+        await exec(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', buildExplorerLaunchScript({ exe, args, cwd: workDir })],
+          { windowsHide: true, timeout: 10000 },
+        );
+        return { method: 'explorer', pid: 0 };
+      } catch {}
+    }
+    try {
+      const { stdout } = await exec(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', buildWmiLaunchScript({ exe, args, cwd: workDir, envOverrides })],
+        { windowsHide: true, timeout: 10000 },
+      );
+      const pid = Number(String(stdout || '').trim());
+      return { method: 'wmi', pid: Number.isInteger(pid) && pid > 0 ? pid : 0 };
+    } catch {}
+  }
+
+  const child = spawn(exe, args, {
+    cwd: workDir,
+    env: { ...process.env, ...(envOverrides || {}) },
+    detached: true,
+    windowsHide: false,
+    stdio: 'ignore',
+  });
+  child.unref?.();
+  return { method: 'detached', pid: Number(child.pid) || 0, child };
 }
 
 export class CdpBridge {
