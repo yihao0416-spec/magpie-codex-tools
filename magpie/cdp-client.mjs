@@ -280,6 +280,15 @@ export class CdpBridge {
     if (initialState) await this.pushState(initialState);
   }
 
+  async reinject(state) {
+    if (!this.connected) return;
+    const source = await getRuntimeSource();
+    await this.send('Runtime.addBinding', { name: '__codexToolsHost' }).catch(() => {});
+    await this.send('Page.addScriptToEvaluateOnNewDocument', { source }).catch(() => {});
+    await this.send('Runtime.evaluate', { expression: source });
+    if (state) await this.pushState(state);
+  }
+
   #handleMessage(raw) {
     let msg;
     try { msg = JSON.parse(typeof raw === 'string' ? raw : String(raw)); }
@@ -330,6 +339,12 @@ export class CdpBridge {
   async pushStats(stats) {
     if (!this.connected) return;
     const expr = `window.__codexToolsStats && window.__codexToolsStats(${JSON.stringify(stats)})`;
+    await this.send('Runtime.evaluate', { expression: expr }).catch(() => {});
+  }
+
+  async pushOverview(overview) {
+    if (!this.connected) return;
+    const expr = `window.__codexToolsOverview && window.__codexToolsOverview(${JSON.stringify(overview)})`;
     await this.send('Runtime.evaluate', { expression: expr }).catch(() => {});
   }
 

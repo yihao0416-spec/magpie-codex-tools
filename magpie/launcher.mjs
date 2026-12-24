@@ -111,6 +111,7 @@ export function createLauncher({
   getRelayInFlight,
   getLastCompleted,
   getLastBreakdown,
+  getOverview,
   onToggleUsage,
   deps = {},
 } = {}) {
@@ -147,6 +148,7 @@ export function createLauncher({
   const statsReaders = new Map(); // bridgeKey -> SessionStatsReader
   const lastActivityKeys = new Map(); // bridgeKey -> serialized activity
   const lastStatsKeys = new Map(); // bridgeKey -> serialized stats
+  const lastOverviewKeys = new Map(); // bridgeKey -> serialized overview
   const procs = new Map(); // instanceId -> ChildProcess
 
   // Auto-watcher state: pre-existing PIDs are snapshotted so live sessions are never killed.
@@ -230,6 +232,7 @@ export function createLauncher({
         pushActivityToAll().catch(() => {});
         activityTickCount += 1;
         if (activityTickCount % 2 === 0) pushStatsToAll().catch(() => {});
+        if (activityTickCount % 33 === 0) pushOverviewToAll().catch(() => {});
       }, 900);
       activityTimer.unref?.();
     } else if (bridges.size === 0 && activityTimer) {
@@ -237,6 +240,7 @@ export function createLauncher({
       activityTimer = null;
       lastActivityKeys.clear();
       lastStatsKeys.clear();
+      lastOverviewKeys.clear();
     }
   }
 
@@ -252,12 +256,15 @@ export function createLauncher({
     };
     const ctx = getBridgeContext(instanceId);
     const threadCtx = ctx.title ? await resolveThreadContext({ codexHome: home(), title: ctx.title }) : null;
-    const [assets, activity, stats] = await Promise.all([
+    const [assets, activity, stats, overview] = await Promise.all([
       buildAssets(enhance),
       buildActivityFor(instanceId, settings, threadCtx),
       buildStatsFor(instanceId, settings, threadCtx),
+      enhance?.topOverview !== false && typeof getOverview === 'function'
+        ? getOverview({ force: false }).catch(() => null)
+        : Promise.resolve(null),
     ]);
-    return { widget, enhance, assets, activity, stats };
+    return { widget, enhance, assets, activity, stats, overview };
   }
 
   async function handleHostEvent(instanceId, payload) {
@@ -273,6 +280,15 @@ export function createLauncher({
         pushStatsFor(instanceId, { force: true }).catch(() => {}),
         pushActivityFor(instanceId, { force: true }).catch(() => {}),
       ]);
+      return;
+    }
+    if (payload.action === 'refresh_overview') {
+      const force = payload.force === true;
+      if (force) {
+        await pushOverviewToAll({ force: true, refresh: true }).catch(() => {});
+      } else {
+        await pushOverviewFor(instanceId, { force: true, refresh: false }).catch(() => {});
+      }
       return;
     }
     if (payload.action === 'toggle_usage') {
@@ -293,10 +309,11 @@ export function createLauncher({
     bridgeContexts.delete(bridgeKey);
     lastActivityKeys.delete(bridgeKey);
     lastStatsKeys.delete(bridgeKey);
+    lastOverviewKeys.delete(bridgeKey);
     statsReaders.delete(bridgeKey);
   }
 
-  async function attachCdp(instanceId, port) {
+  async function attachCdp(instanceId, port, { reinject = false } = {}) {
     const targets = await listCdpTargets(port);
     if (!targets.length) return null;
     const appTargets = targets.filter(t => String(t.url || '').startsWith('app://'));
@@ -307,7 +324,18 @@ export function createLauncher({
       const targetKey = String(target.id || target.webSocketDebuggerUrl || '0');
       const bridgeKey = prefix + targetKey;
       const existing = bridges.get(bridgeKey);
-      if (existing?.connected) continue;
+      if (existing?.connected) {
+        if (!reinject) continue;
+        try {
+          const state = await buildInjectState(bridgeKey);
+          if (typeof existing.reinject === 'function') await existing.reinject(state);
+          else await existing.pushState?.(state);
+          lastActivityKeys.set(bridgeKey, JSON.stringify(state.activity ?? null));
+          lastStatsKeys.set(bridgeKey, JSON.stringify(state.stats ?? null));
+          lastOverviewKeys.set(bridgeKey, JSON.stringify(state.overview ?? null));
+        } catch {}
+        continue;
+      }
 
       const bridge = new CdpBridge(target.webSocketDebuggerUrl, {
         onHostEvent: payload => handleHostEvent(bridgeKey, payload),
@@ -322,6 +350,7 @@ export function createLauncher({
         bridges.set(bridgeKey, bridge);
         lastActivityKeys.set(bridgeKey, JSON.stringify(state.activity ?? null));
         lastStatsKeys.set(bridgeKey, JSON.stringify(state.stats ?? null));
+        lastOverviewKeys.set(bridgeKey, JSON.stringify(state.overview ?? null));
         syncActivityTimer();
       } catch {}
     }
@@ -505,9 +534,10 @@ export function createLauncher({
     if (!def) throw new Error('未找到指定实例。');
 
     if ((await listCdpTargets(def.port)).length > 0) {
-      await attachCdp(def.id, def.port);
-      await pushStateToAll();
-      return status();
+      const bridge = await attachCdp(def.id, def.port, { reinject: true });
+      if (!bridge) await pushStateToAll();
+      const st = await status();
+      return { ...st, attached: Boolean(bridge), refreshed: Boolean(bridge) };
     }
 
     if (def.builtin) {
@@ -635,12 +665,45 @@ export function createLauncher({
     await Promise.all([...bridges.keys()].map(id => pushStatsFor(id, { force })));
   }
 
+  async function pushOverviewFor(instanceId, { force = false, refresh = false } = {}) {
+    const bridge = bridges.get(instanceId);
+    if (!bridge?.connected) return;
+    const settings = await readCurrentSettings();
+    const overview = settings?.enhance?.topOverview !== false && typeof getOverview === 'function'
+      ? await getOverview({ force: refresh }).catch(() => null)
+      : null;
+    const key = JSON.stringify(overview ?? null);
+    if (!force && key === lastOverviewKeys.get(instanceId)) return;
+    lastOverviewKeys.set(instanceId, key);
+    await bridge.pushOverview(overview);
+  }
+
+  async function pushOverviewToAll({ force = false, refresh = false } = {}) {
+    if (!bridges.size) return;
+    if (refresh && typeof getOverview === 'function') {
+      const settings = await readCurrentSettings();
+      const overview = settings?.enhance?.topOverview !== false
+        ? await getOverview({ force: true }).catch(() => null)
+        : null;
+      const key = JSON.stringify(overview ?? null);
+      await Promise.all([...bridges.entries()].map(async ([id, bridge]) => {
+        if (!bridge?.connected) return;
+        if (!force && key === lastOverviewKeys.get(id)) return;
+        lastOverviewKeys.set(id, key);
+        await bridge.pushOverview(overview);
+      }));
+      return;
+    }
+    await Promise.all([...bridges.keys()].map(id => pushOverviewFor(id, { force, refresh: false })));
+  }
+
   async function pushStateToAll() {
     if (!bridges.size) return;
     await Promise.all([...bridges.entries()].map(async ([id, bridge]) => {
       const state = await buildInjectState(id);
       lastActivityKeys.set(id, JSON.stringify(state.activity ?? null));
       lastStatsKeys.set(id, JSON.stringify(state.stats ?? null));
+      lastOverviewKeys.set(id, JSON.stringify(state.overview ?? null));
       await bridge.pushState(state);
     }));
   }
@@ -661,6 +724,7 @@ export function createLauncher({
     pushStateToAll,
     pushActivityToAll,
     pushStatsToAll,
+    pushOverviewToAll,
     hasConnectedBridge,
     startWatcher,
     stopWatcher,

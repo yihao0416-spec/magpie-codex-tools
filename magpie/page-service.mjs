@@ -11,6 +11,7 @@ import { deleteSessions, listSessions, purgeTrash, restoreSessions } from './ses
 import { runCleanup, scanCleanup } from './cleanup.mjs';
 import { addTask, deleteTask, listProjects, openProjectFolder, updateTask, upsertProject } from './projects.mjs';
 import { createLauncher } from './launcher.mjs';
+import { createOverviewReader } from './overview.mjs';
 
 const DEFAULT_PORT = 43177;
 const SERVICE_NAME = 'magpie-codex-tools';
@@ -54,7 +55,7 @@ async function readJsonBody(request, maxBytes = 65536) {
   }
 }
 
-export function createPageServiceHandler({ controls, pageToken, ready = Promise.resolve(), trashDir, codexHome, projectsStorePath, launcher, dataDir }) {
+export function createPageServiceHandler({ controls, pageToken, ready = Promise.resolve(), trashDir, codexHome, projectsStorePath, launcher, dataDir, overviewReader }) {
   let queue = ready;
   const checkAuth = request => Boolean(pageToken && request.headers.get('x-magpie-codex-tools') === pageToken);
   const home = () => resolveCodexHome(codexHome);
@@ -110,6 +111,15 @@ export function createPageServiceHandler({ controls, pageToken, ready = Promise.
           return json(await controls.updateEnhance(data));
         } catch (error) {
           return json({ error: error.message || '保存增强配置失败。' }, error.status || 400);
+        }
+      }
+
+      if (url.pathname === '/api/overview' && request.method === 'GET') {
+        if (!overviewReader) return json({ error: '总览服务未就绪。' }, 503);
+        try {
+          return json(await overviewReader.read({ force: url.searchParams.get('force') === '1' }));
+        } catch (error) {
+          return json({ error: error.message || '读取今日总览失败。' }, 500);
         }
       }
 
@@ -324,6 +334,9 @@ export async function startPageService(input, options = {}) {
   const relay = relayController(input.directory, {
     onActivityChange: () => launcher?.pushActivityToAll?.().catch(() => {}),
   });
+  const overviewReader = createOverviewReader({
+    getRelayStatus: () => relay.status(),
+  });
   launcher = createLauncher({
     dataDir,
     trashDir,
@@ -332,6 +345,7 @@ export async function startPageService(input, options = {}) {
     getRelayInFlight: () => relay.getInFlight(),
     getLastCompleted: ids => relay.getLastCompleted(ids),
     getLastBreakdown: id => relay.getLastBreakdown(id),
+    getOverview: opts => overviewReader.read(opts),
     onToggleUsage: async () => {
       const cur = await readSettings(settingsFile);
       await controls.change('usage', !cur.usage);
@@ -351,20 +365,25 @@ export async function startPageService(input, options = {}) {
     projectsStorePath,
     dataDir,
     launcher,
+    overviewReader,
     ready: new Promise(resolve => { ready = resolve; }),
   });
   const start = () => {
     try {
       started = Bun.serve({ hostname: '127.0.0.1', port, idleTimeout: 150, fetch: handler });
-      process.once('SIGTERM', () => relay.drain());
-      process.once('SIGINT', () => relay.drain());
+      const shutdown = () => {
+        relay.drain();
+        try { started?.stop?.(false); } catch {}
+      };
+      process.once('SIGTERM', shutdown);
+      process.once('SIGINT', shutdown);
       controls.restore().catch(() => {}).finally(() => {
         ready();
         launcher.startWatcher().catch(() => {});
       });
     } catch (error) {
       if (error.code !== 'EADDRINUSE' && !/address already in use/i.test(error.message)) throw error;
-      setTimeout(start, 1200).unref();
+      setTimeout(start, 300).unref();
     }
   };
   start();

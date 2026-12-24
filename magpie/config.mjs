@@ -83,6 +83,7 @@ function normalizeEnhance(value) {
   return {
     autoInject: src.autoInject !== false,
     requestStatus: src.requestStatus !== false,
+    topOverview: src.topOverview !== false,
     theme,
     accent,
     customCss,

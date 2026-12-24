@@ -44,6 +44,7 @@
     },
     enhance: {
       requestStatus: true,
+      topOverview: true,
       theme: 'default',
       accent: '',
       customCss: '',
@@ -62,6 +63,7 @@
     },
     activity: null,
     stats: null,
+    overview: null,
   };
 
   let observer;
@@ -70,6 +72,8 @@
   let toastTimer;
   let splashTimer;
   let openPopover = null; // 'stats' | 'tokens' | 'context' | null
+  let overviewOpen = false;
+  let overviewLoading = false;
   let lastReportedTitle = null;
   let lastReportedRunning = null;
   let cachedBaseDark = null;
@@ -217,6 +221,100 @@
     const val = Number(n);
     if (!Number.isFinite(val)) return '—';
     return `${val.toFixed(1).replace(/\.0$/, '')}%`;
+  }
+
+  function formatUsd(n) {
+    const val = Number(n);
+    if (!Number.isFinite(val) || val <= 0) return '$0.00';
+    if (val < 0.01) return `$${val.toFixed(4)}`;
+    return `$${val.toFixed(2)}`;
+  }
+
+  function formatBytesShort(n) {
+    const val = Math.max(0, Number(n) || 0);
+    if (val < 1024) return `${Math.round(val)} B`;
+    if (val < 1048576) return `${(val / 1024).toFixed(1)} KB`;
+    if (val < 1073741824) return `${(val / 1048576).toFixed(1)} MB`;
+    return `${(val / 1073741824).toFixed(2)} GB`;
+  }
+
+  function formatBalanceText(raw) {
+    const s = String(raw || '').trim();
+    const neg = /^([$\u00a5])\s*-\s*(.+)$/.exec(s);
+    if (neg) return `-${neg[1]}${neg[2]}`;
+    return s;
+  }
+
+  function parseBalanceNumber(raw) {
+    const cleaned = String(raw || '').replace(/[^0-9.\-]/g, '');
+    if (!cleaned || cleaned === '-') return null;
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function formatResetTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return '';
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${mm}/${dd} ${hh}:${mi} 重置`;
+  }
+
+  function formatClock(ms) {
+    const d = new Date(ms);
+    if (!Number.isFinite(d.getTime())) return '';
+    return [d.getHours(), d.getMinutes(), d.getSeconds()]
+      .map(v => String(v).padStart(2, '0'))
+      .join(':');
+  }
+
+  function makeChartIcon(size = 12) {
+    return makeSvg(size, [
+      ['path', { d: 'M2.2,9.8 L2.2,6.2', stroke: 'currentColor', 'stroke-width': 1.35, 'stroke-linecap': 'round' }],
+      ['path', { d: 'M6,9.8 L6,2.6', stroke: 'currentColor', 'stroke-width': 1.35, 'stroke-linecap': 'round' }],
+      ['path', { d: 'M9.8,9.8 L9.8,4.6', stroke: 'currentColor', 'stroke-width': 1.35, 'stroke-linecap': 'round' }],
+    ]);
+  }
+
+  function makeRefreshIcon(size = 12) {
+    return makeSvg(size, [
+      ['path', { d: 'M9.8,5.8 A3.8,3.8 0 1 1 8.8,3.3', stroke: 'currentColor', 'stroke-width': 1.2, 'stroke-linecap': 'round' }],
+      ['path', { d: 'M9.2,1.8 L9.2,3.6 L7.4,3.6', stroke: 'currentColor', 'stroke-width': 1.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }],
+    ]);
+  }
+
+  function makeChevronIcon(open) {
+    return makeSvg(10, [
+      ['path', {
+        d: open ? 'M2.2,6.5 L5,3.5 L7.8,6.5' : 'M2.2,3.8 L5,6.8 L7.8,3.8',
+        stroke: 'currentColor',
+        'stroke-width': 1.3,
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+      }],
+    ], '0 0 10 10');
+  }
+
+  function getTitlebarGeometry() {
+    let rect = null;
+    try {
+      const wco = navigator.windowControlsOverlay;
+      if (wco && wco.visible && typeof wco.getTitlebarAreaRect === 'function') {
+        const r = wco.getTitlebarAreaRect();
+        if (r && r.width > 0 && r.height > 0) rect = r;
+      }
+    } catch {}
+    const rightInset = rect
+      ? Math.max(110, Math.min(220, Math.round(window.innerWidth - rect.right)))
+      : 144;
+    const barHeight = rect
+      ? Math.max(28, Math.min(48, Math.round(rect.height)))
+      : 36;
+    const availWidth = rect ? Math.round(rect.width) : Math.max(0, window.innerWidth - rightInset);
+    return { rightInset, barHeight, availWidth };
   }
 
   function makeSvg(size, children, viewBox = '0 0 12 12') {
@@ -439,6 +537,218 @@
         font-size: 11px;
         opacity: 0.45;
         text-align: right;
+      }
+      #codex-tools-topbar {
+        position: fixed;
+        z-index: 2147483004;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 26px;
+        padding: 0 9px;
+        border-radius: 7px;
+        border: 1px solid ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.09)'};
+        background: ${dark ? 'rgba(255,255,255,0.055)' : 'rgba(0,0,0,0.045)'};
+        color: ${dark ? 'rgba(244,244,248,0.84)' : 'rgba(24,24,27,0.82)'};
+        font: 11.5px/1 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+        -webkit-app-region: no-drag;
+        app-region: no-drag;
+        transition: background-color 0.12s, border-color 0.12s, color 0.12s;
+      }
+      #codex-tools-topbar:hover,
+      #codex-tools-topbar.ct-active {
+        background: ${dark ? 'rgba(255,255,255,0.11)' : 'rgba(0,0,0,0.08)'};
+        border-color: ${dark ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.15)'};
+        color: ${dark ? '#ffffff' : '#09090b'};
+      }
+      #codex-tools-topbar .ct-tb-sep { opacity: 0.4; }
+      #codex-tools-topbar .ct-tb-val { font-weight: 600; }
+      #codex-tools-topbar .ct-tb-ok { color: ${dark ? '#4ade80' : '#16a34a'}; }
+      #codex-tools-topbar .ct-tb-warn { color: ${dark ? '#fbbf24' : '#d97706'}; }
+      #codex-tools-overview-pop {
+        position: fixed;
+        z-index: 2147483006;
+        width: 348px;
+        max-width: calc(100vw - 16px);
+        max-height: calc(100vh - 56px);
+        overflow-y: auto;
+        box-sizing: border-box;
+        padding: 13px 14px;
+        border-radius: 12px;
+        background: ${dark ? 'rgba(28, 28, 33, 0.97)' : 'rgba(255, 255, 255, 0.98)'};
+        color: ${dark ? '#f0f0f5' : '#18181b'};
+        border: 1px solid ${dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.10)'};
+        box-shadow: 0 16px 40px ${dark ? 'rgba(0,0,0,0.52)' : 'rgba(0,0,0,0.16)'};
+        backdrop-filter: blur(18px);
+        font: 12.5px/1.4 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      #codex-tools-overview-pop .ct-ov-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding-bottom: 9px;
+        margin-bottom: 10px;
+        border-bottom: 1px solid ${dark ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.08)'};
+      }
+      #codex-tools-overview-pop .ct-ov-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 600;
+        font-size: 13px;
+      }
+      #codex-tools-overview-pop .ct-ov-date {
+        font-weight: 400;
+        font-size: 11px;
+        opacity: 0.48;
+      }
+      #codex-tools-overview-pop .ct-ov-refresh {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        appearance: none;
+        border: 1px solid ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.10)'};
+        background: ${dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.035)'};
+        color: inherit;
+        font: 11px/1 inherit;
+        padding: 5px 8px;
+        border-radius: 6px;
+        cursor: pointer;
+        opacity: 0.85;
+      }
+      #codex-tools-overview-pop .ct-ov-refresh:hover {
+        opacity: 1;
+        background: ${dark ? 'rgba(255,255,255,0.11)' : 'rgba(0,0,0,0.075)'};
+      }
+      #codex-tools-overview-pop .ct-spin svg {
+        animation: ct-ov-spin 0.8s linear infinite;
+      }
+      @keyframes ct-ov-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      #codex-tools-overview-pop .ct-ov-kpis {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 7px;
+        margin-bottom: 11px;
+      }
+      #codex-tools-overview-pop .ct-ov-kpi {
+        padding: 8px 9px;
+        border-radius: 9px;
+        background: ${dark ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.035)'};
+        border: 1px solid ${dark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.05)'};
+      }
+      #codex-tools-overview-pop .ct-ov-kpi-label {
+        font-size: 11px;
+        opacity: 0.56;
+        margin-bottom: 3px;
+      }
+      #codex-tools-overview-pop .ct-ov-kpi-val {
+        font-size: 15.5px;
+        font-weight: 600;
+        line-height: 1.2;
+      }
+      #codex-tools-overview-pop .ct-ov-kpi-sub {
+        font-size: 10.5px;
+        opacity: 0.50;
+        margin-top: 3px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #codex-tools-overview-pop .ct-ov-section-title {
+        font-size: 11px;
+        font-weight: 600;
+        opacity: 0.52;
+        margin: 10px 0 4px;
+        padding-top: 8px;
+        border-top: 1px solid ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)'};
+      }
+      #codex-tools-overview-pop .ct-ov-list {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      #codex-tools-overview-pop .ct-ov-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 3px 0;
+      }
+      #codex-tools-overview-pop .ct-ov-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        opacity: 0.70;
+        min-width: 0;
+      }
+      #codex-tools-overview-pop .ct-ov-sub {
+        font-size: 10.5px;
+        opacity: 0.55;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #codex-tools-overview-pop .ct-ov-val {
+        font-weight: 500;
+        opacity: 0.94;
+        text-align: right;
+        white-space: nowrap;
+      }
+      #codex-tools-overview-pop .ct-ov-ok { color: ${dark ? '#4ade80' : '#16a34a'}; }
+      #codex-tools-overview-pop .ct-ov-warn { color: ${dark ? '#fbbf24' : '#d97706'}; }
+      #codex-tools-overview-pop .ct-ov-bad { color: ${dark ? '#f87171' : '#dc2626'}; }
+      #codex-tools-overview-pop .ct-ov-quota-item {
+        padding: 4px 0;
+      }
+      #codex-tools-overview-pop .ct-ov-quota-bar {
+        height: 3px;
+        width: 100%;
+        border-radius: 999px;
+        overflow: hidden;
+        background: ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.08)'};
+        margin-top: 4px;
+      }
+      #codex-tools-overview-pop .ct-ov-quota-fill {
+        height: 100%;
+        border-radius: 999px;
+      }
+      #codex-tools-overview-pop .ct-ov-quota-meta {
+        font-size: 10.5px;
+        opacity: 0.48;
+        margin-top: 2px;
+      }
+      #codex-tools-overview-pop .ct-ov-err {
+        font-size: 11px;
+        color: ${dark ? '#fca5a5' : '#b91c1c'};
+        background: ${dark ? 'rgba(248,113,113,0.12)' : 'rgba(220,38,38,0.08)'};
+        border-radius: 7px;
+        padding: 5px 8px;
+        margin-bottom: 6px;
+      }
+      #codex-tools-overview-pop .ct-ov-empty {
+        font-size: 11.5px;
+        opacity: 0.48;
+        padding: 4px 0;
+      }
+      #codex-tools-overview-pop .ct-ov-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-top: 10px;
+        padding-top: 8px;
+        border-top: 1px solid ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)'};
+        font-size: 11px;
+        opacity: 0.56;
       }
       #codex-tools-welcome {
         display: flex;
@@ -710,6 +1020,335 @@
     document.querySelectorAll('#codex-tools-usage .ct-seg.ct-active').forEach(b => b.classList.remove('ct-active'));
   }
 
+  function closeOverviewPopover() {
+    overviewOpen = false;
+    document.getElementById('codex-tools-overview-pop')?.remove();
+    document.getElementById('codex-tools-topbar')?.classList.remove('ct-active');
+  }
+
+  function makeOvRow(label, value, { sub = '', valueClass = '', title = '' } = {}) {
+    const row = document.createElement('div');
+    row.className = 'ct-ov-row';
+    const left = document.createElement('span');
+    left.className = 'ct-ov-label';
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = label;
+    left.appendChild(labelSpan);
+    if (sub) {
+      const subSpan = document.createElement('span');
+      subSpan.className = 'ct-ov-sub';
+      subSpan.textContent = sub;
+      left.appendChild(subSpan);
+    }
+    const right = document.createElement('span');
+    right.className = 'ct-ov-val' + (valueClass ? ' ' + valueClass : '');
+    right.textContent = value;
+    if (title) right.title = title;
+    row.append(left, right);
+    return row;
+  }
+
+  function makeOvKpi(label, value, sub, valueClass = '') {
+    const card = document.createElement('div');
+    card.className = 'ct-ov-kpi';
+    const l = document.createElement('div');
+    l.className = 'ct-ov-kpi-label';
+    l.textContent = label;
+    const v = document.createElement('div');
+    v.className = 'ct-ov-kpi-val' + (valueClass ? ' ' + valueClass : '');
+    v.textContent = value;
+    const s = document.createElement('div');
+    s.className = 'ct-ov-kpi-sub';
+    s.textContent = sub;
+    card.append(l, v, s);
+    return card;
+  }
+
+  function renderOverviewPopover() {
+    const existing = document.getElementById('codex-tools-overview-pop');
+    const btn = document.getElementById('codex-tools-topbar');
+    if (!overviewOpen || state.enhance?.topOverview === false || !btn) {
+      if (existing) existing.remove();
+      return;
+    }
+
+    let pop = existing;
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'codex-tools-overview-pop';
+      pop.addEventListener('mousedown', ev => { ev.stopPropagation(); ev.preventDefault(); });
+      document.body.appendChild(pop);
+    }
+    pop.replaceChildren();
+
+    const ov = state.overview;
+    const today = ov?.today || {
+      calls: 0, errorCalls: 0, uncachedInputTokens: 0, cacheReadTokens: 0,
+      cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0,
+      cacheHitPct: null, costUsd: 0, avgTtftSec: null, avgTps: null, sessionCount: 0,
+      providers: [],
+    };
+
+    // Header
+    const head = document.createElement('div');
+    head.className = 'ct-ov-head';
+    const title = document.createElement('span');
+    title.className = 'ct-ov-title';
+    title.append(makeChartIcon(13), document.createTextNode('今日 Codex 总览'));
+    if (ov?.date) {
+      const dateSpan = document.createElement('span');
+      dateSpan.className = 'ct-ov-date';
+      dateSpan.textContent = ov.date.slice(5).replace('-', '/');
+      title.appendChild(dateSpan);
+    }
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'ct-ov-refresh' + (overviewLoading ? ' ct-spin' : '');
+    refreshBtn.append(makeRefreshIcon(11), document.createTextNode('刷新'));
+    refreshBtn.addEventListener('mousedown', ev => { ev.preventDefault(); ev.stopPropagation(); });
+    refreshBtn.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      overviewLoading = true;
+      renderOverviewPopover();
+      sendHost({ action: 'refresh_overview', force: true });
+    });
+    head.append(title, refreshBtn);
+    pop.appendChild(head);
+
+    if (ov?.usageError) {
+      const err = document.createElement('div');
+      err.className = 'ct-ov-err';
+      err.textContent = '用量读取异常：' + ov.usageError;
+      pop.appendChild(err);
+    }
+
+    // 3-tile KPI strip
+    const kpis = document.createElement('div');
+    kpis.className = 'ct-ov-kpis';
+    const tokSub = today.calls > 0
+      ? `${today.calls} 次 · ${today.sessionCount} 会话`
+      : '今日暂无请求';
+    const cacheClass = Number(today.cacheHitPct) >= 80 ? 'ct-ov-ok'
+      : (today.cacheHitPct !== null && Number(today.cacheHitPct) < 50 ? 'ct-ov-warn' : '');
+    const cacheSub = `读 ${formatTokensShort(today.cacheReadTokens, '')}`;
+    const costSub = Number(today.avgTps) > 0
+      ? `${today.avgTps} tok/s`
+      : (Number(today.avgTtftSec) > 0 ? `TTFT ${today.avgTtftSec}s` : '估算花费');
+    kpis.append(
+      makeOvKpi('今日 Token', formatTokensShort(today.totalTokens, ''), tokSub),
+      makeOvKpi('整体缓存', formatPercent(today.cacheHitPct), cacheSub, cacheClass),
+      makeOvKpi('估算花费', formatUsd(today.costUsd), costSub),
+    );
+    pop.appendChild(kpis);
+
+    // Token breakdown
+    const breakdown = document.createElement('div');
+    breakdown.className = 'ct-ov-list';
+    const outText = today.reasoningTokens > 0
+      ? `${formatTokensExact(today.outputTokens)} (含推理 ${formatTokensShort(today.reasoningTokens, '')})`
+      : formatTokensExact(today.outputTokens);
+    breakdown.append(
+      makeOvRow('未缓存输入', formatTokensExact(today.uncachedInputTokens)),
+      makeOvRow('缓存读取', formatTokensExact(today.cacheReadTokens)),
+      makeOvRow('输出', outText),
+    );
+    if (today.cacheWriteTokens > 0) {
+      breakdown.appendChild(makeOvRow('缓存写入', formatTokensExact(today.cacheWriteTokens)));
+    }
+    if (today.errorCalls > 0) {
+      breakdown.appendChild(makeOvRow('异常请求', `${today.errorCalls} 次`, { valueClass: 'ct-ov-warn' }));
+    }
+    pop.appendChild(breakdown);
+
+    // Balances & quotas
+    const qTitle = document.createElement('div');
+    qTitle.className = 'ct-ov-section-title';
+    qTitle.textContent = '中转站余额与订阅额度';
+    pop.appendChild(qTitle);
+
+    if (ov?.quotasError) {
+      const err = document.createElement('div');
+      err.className = 'ct-ov-err';
+      err.textContent = '余额读取异常：' + ov.quotasError;
+      pop.appendChild(err);
+    }
+
+    const quotas = Array.isArray(ov?.quotas) ? ov.quotas : [];
+    if (quotas.length) {
+      const qList = document.createElement('div');
+      qList.className = 'ct-ov-list';
+      for (const item of quotas) {
+        const label = item.name || item.provider;
+        const sub = item.kind === 'subscription' ? (item.plan || item.user || '') : '';
+        if (item.error) {
+          qList.appendChild(makeOvRow(label, '读取失败', { sub, valueClass: 'ct-ov-bad', title: item.error }));
+          continue;
+        }
+        if (Array.isArray(item.windows) && item.windows.length > 0) {
+          const w = item.windows[0];
+          const rem = w.remaining !== null && Number.isFinite(Number(w.remaining)) ? Math.max(0, Math.min(100, Number(w.remaining))) : null;
+          const wrap = document.createElement('div');
+          wrap.className = 'ct-ov-quota-item';
+          const wText = w.unlimited ? '不限量' : (rem !== null ? `${w.name || '额度'} 剩 ${rem}%` : (w.display || '—'));
+          const wClass = rem !== null ? (rem <= 15 ? 'ct-ov-bad' : rem <= 35 ? 'ct-ov-warn' : 'ct-ov-ok') : '';
+          wrap.appendChild(makeOvRow(label, wText, { sub, valueClass: wClass }));
+          if (rem !== null && !w.unlimited) {
+            const bar = document.createElement('div');
+            bar.className = 'ct-ov-quota-bar';
+            const fill = document.createElement('div');
+            fill.className = 'ct-ov-quota-fill';
+            fill.style.width = `${rem}%`;
+            fill.style.background = rem <= 15 ? '#f87171' : rem <= 35 ? '#fbbf24' : '#22c55e';
+            bar.appendChild(fill);
+            wrap.appendChild(bar);
+          }
+          const resetText = formatResetTime(w.resetsAt);
+          if (resetText) {
+            const meta = document.createElement('div');
+            meta.className = 'ct-ov-quota-meta';
+            meta.textContent = resetText;
+            wrap.appendChild(meta);
+          }
+          qList.appendChild(wrap);
+        } else if (item.balance) {
+          const balNum = parseBalanceNumber(item.balance);
+          const balClass = balNum !== null && balNum < 0 ? 'ct-ov-bad'
+            : (balNum !== null && balNum === 0 ? 'ct-ov-warn' : '');
+          qList.appendChild(makeOvRow(label, formatBalanceText(item.balance), { sub, valueClass: balClass }));
+        }
+      }
+      pop.appendChild(qList);
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'ct-ov-empty';
+      empty.textContent = overviewLoading ? '正在读取余额与额度…' : '暂未检测到已配置的余额或订阅';
+      pop.appendChild(empty);
+    }
+
+    // Today's provider breakdown
+    const providers = Array.isArray(today.providers) ? today.providers.slice(0, 4) : [];
+    if (providers.length > 0) {
+      const pTitle = document.createElement('div');
+      pTitle.className = 'ct-ov-section-title';
+      pTitle.textContent = '今日分中转站消耗';
+      pop.appendChild(pTitle);
+      const pList = document.createElement('div');
+      pList.className = 'ct-ov-list';
+      for (const p of providers) {
+        const right = `${formatTokensShort(p.totalTokens, '')} · 缓存 ${formatPercent(p.cacheHitPct)} · ${formatUsd(p.costUsd)}`;
+        pList.appendChild(makeOvRow(p.id, right, { sub: `${p.calls}次` }));
+      }
+      pop.appendChild(pList);
+    }
+
+    // Footer
+    const foot = document.createElement('div');
+    foot.className = 'ct-ov-foot';
+    const footLeft = document.createElement('span');
+    if (Number(ov?.relay?.bypassedCount) > 0) {
+      footLeft.className = 'ct-ov-warn';
+      footLeft.textContent = `${ov.relay.bypassedCount} 路直连回退中`;
+    } else if (Number(ov?.relay?.compressed) > 0) {
+      footLeft.textContent = `压缩省流 ${formatBytesShort(ov.relay.savedBytes)} (${ov.relay.compressed}次)`;
+    } else {
+      footLeft.textContent = 'Magpie 今日账本';
+    }
+    const footRight = document.createElement('span');
+    footRight.textContent = overviewLoading
+      ? '刷新中…'
+      : (ov?.updatedAt ? `更新于 ${formatClock(ov.updatedAt)}` : '点击刷新获取数据');
+    foot.append(footLeft, footRight);
+    pop.appendChild(foot);
+
+    const br = btn.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const left = Math.max(8, Math.min(window.innerWidth - pr.width - 8, br.right - pr.width));
+    const top = Math.max(8, Math.round(br.bottom + 6));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function renderTopOverview() {
+    const existing = document.getElementById('codex-tools-topbar');
+    if (state.enhance?.topOverview === false) {
+      if (existing) existing.remove();
+      closeOverviewPopover();
+      return;
+    }
+
+    let btn = existing;
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'codex-tools-topbar';
+      btn.setAttribute('aria-label', '今日 Codex 总览与中转站余额');
+      btn.addEventListener('mousedown', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      btn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (overviewOpen) {
+          closeOverviewPopover();
+          return;
+        }
+        closePopover();
+        overviewOpen = true;
+        btn.classList.add('ct-active');
+        const stale = !state.overview || (Date.now() - (Number(state.overview.updatedAt) || 0)) > 8000;
+        if (stale) overviewLoading = true;
+        renderTopOverview();
+        sendHost({ action: 'refresh_overview', force: stale });
+      });
+      document.body.appendChild(btn);
+    }
+
+    const { rightInset, barHeight, availWidth } = getTitlebarGeometry();
+    btn.style.top = `${Math.max(3, Math.round((barHeight - 26) / 2))}px`;
+    btn.style.right = `${rightInset + 10}px`;
+    btn.classList.toggle('ct-active', overviewOpen);
+
+    const ov = state.overview;
+    const today = ov?.today;
+    const nodes = [makeChartIcon(12)];
+    if (today && Number(today.calls) > 0) {
+      if (availWidth >= 740) {
+        const tok = document.createElement('span');
+        tok.className = 'ct-tb-val';
+        tok.textContent = formatTokensShort(today.totalTokens, '');
+        nodes.push(document.createTextNode('今日'), tok);
+        if (today.cacheHitPct !== null && today.cacheHitPct !== undefined) {
+          const sep = document.createElement('span');
+          sep.className = 'ct-tb-sep';
+          sep.textContent = '·';
+          const cache = document.createElement('span');
+          cache.className = 'ct-tb-val ' + (Number(today.cacheHitPct) >= 80 ? 'ct-tb-ok' : (Number(today.cacheHitPct) < 50 ? 'ct-tb-warn' : ''));
+          cache.textContent = formatPercent(today.cacheHitPct);
+          nodes.push(sep, document.createTextNode('缓存'), cache);
+        }
+        nodes.push(makeChevronIcon(overviewOpen));
+      } else if (availWidth >= 540) {
+        const tok = document.createElement('span');
+        tok.className = 'ct-tb-val';
+        tok.textContent = formatTokensShort(today.totalTokens, '');
+        nodes.push(document.createTextNode('今日'), tok, makeChevronIcon(overviewOpen));
+      } else {
+        const tok = document.createElement('span');
+        tok.className = 'ct-tb-val';
+        tok.textContent = formatTokensShort(today.totalTokens, '');
+        nodes.push(tok);
+      }
+    } else {
+      nodes.push(document.createTextNode('今日总览'), makeChevronIcon(overviewOpen));
+    }
+    btn.replaceChildren(...nodes);
+
+    if (overviewOpen) renderOverviewPopover();
+    else document.getElementById('codex-tools-overview-pop')?.remove();
+  }
+
   function makePopRow(label, value, dotColor = '') {
     const row = document.createElement('div');
     row.className = 'ct-pop-row';
@@ -856,6 +1495,7 @@
     btn.addEventListener('click', ev => {
       ev.preventDefault();
       ev.stopPropagation();
+      closeOverviewPopover();
       openPopover = openPopover === id ? null : id;
       document.querySelectorAll('#codex-tools-usage .ct-seg').forEach(b => {
         b.classList.toggle('ct-active', b.dataset.seg === openPopover);
@@ -962,6 +1602,7 @@
     renderWelcomeBanner();
     renderRequestStatus();
     renderUsageBar();
+    renderTopOverview();
   }
 
   function scheduleRefresh() {
@@ -970,16 +1611,22 @@
   }
 
   function onGlobalMouseDown(ev) {
-    if (!openPopover) return;
-    const pop = document.getElementById('codex-tools-popover');
-    const bar = document.getElementById('codex-tools-usage');
-    if (pop?.contains(ev.target) || bar?.contains(ev.target)) return;
-    closePopover();
+    if (openPopover) {
+      const pop = document.getElementById('codex-tools-popover');
+      const bar = document.getElementById('codex-tools-usage');
+      if (!pop?.contains(ev.target) && !bar?.contains(ev.target)) closePopover();
+    }
+    if (overviewOpen) {
+      const ovPop = document.getElementById('codex-tools-overview-pop');
+      const topBtn = document.getElementById('codex-tools-topbar');
+      if (!ovPop?.contains(ev.target) && !topBtn?.contains(ev.target)) closeOverviewPopover();
+    }
   }
 
   function onGlobalKeyDown(ev) {
-    if (ev.key === 'Escape' && openPopover) {
+    if (ev.key === 'Escape' && (openPopover || overviewOpen)) {
       closePopover();
+      closeOverviewPopover();
       return;
     }
     if (state.widget?.hotkey !== false && ev.ctrlKey && ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'u') {
@@ -990,6 +1637,7 @@
 
   function onGlobalResize() {
     if (openPopover) renderPopover();
+    renderTopOverview();
   }
 
   window.__codexToolsUpdate = nextState => {
@@ -1017,6 +1665,12 @@
     renderUsageBar();
   };
 
+  window.__codexToolsOverview = nextOverview => {
+    state.overview = nextOverview && typeof nextOverview === 'object' ? nextOverview : null;
+    overviewLoading = false;
+    renderTopOverview();
+  };
+
   window.__codexToolsNotify = text => {
     clearTimeout(toastTimer);
     let toast = document.getElementById('codex-tools-toast');
@@ -1041,6 +1695,7 @@
     document.removeEventListener('mousedown', onGlobalMouseDown, true);
     document.removeEventListener('keydown', onGlobalKeyDown, true);
     window.removeEventListener('resize', onGlobalResize);
+    navigator.windowControlsOverlay?.removeEventListener?.('geometrychange', onGlobalResize);
     for (const id of [
       'codex-tools-theme',
       'codex-tools-custom-css',
@@ -1050,6 +1705,8 @@
       'codex-tools-status',
       'codex-tools-usage',
       'codex-tools-popover',
+      'codex-tools-topbar',
+      'codex-tools-overview-pop',
       'codex-tools-toast',
     ]) {
       document.getElementById(id)?.remove();
@@ -1075,4 +1732,5 @@
   document.addEventListener('mousedown', onGlobalMouseDown, true);
   document.addEventListener('keydown', onGlobalKeyDown, true);
   window.addEventListener('resize', onGlobalResize);
+  navigator.windowControlsOverlay?.addEventListener?.('geometrychange', onGlobalResize);
 })();

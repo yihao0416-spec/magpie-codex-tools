@@ -210,6 +210,7 @@
     if (!enhance) return;
     el('enhance-autoInject').checked = enhance.autoInject !== false;
     el('enhance-requestStatus').checked = enhance.requestStatus !== false;
+    el('enhance-topOverview').checked = enhance.topOverview !== false;
     el('enhance-theme').value = enhance.theme || 'default';
     el('enhance-accent').value = enhance.accent || '';
     el('enhance-css').value = enhance.customCss || '';
@@ -430,7 +431,10 @@
     try {
       const res = await api('api/launcher/start', { method: 'POST', body: { id, restart }, timeout: 28000 });
       renderLauncher(res);
-      showToast(res.attached ? '已启动并完成 CDP 注入' : '已启动 Codex，等待窗口就绪');
+      const msg = res.refreshed
+        ? '已刷新注入到 Codex 窗口'
+        : (res.attached ? '已启动并完成 CDP 注入' : '已启动 Codex，等待窗口就绪');
+      showToast(msg);
       setStatusChip(res.attached ? '运行中' : '已就绪', res.attached ? 'live' : '');
     } catch (err) {
       showError(err.message);
@@ -456,7 +460,7 @@
       : '已保存，当前 Codex 尚未注入，请先点上方「重启并注入」或重开 Codex';
   }
 
-  for (const key of ['autoInject', 'requestStatus', 'wallpaperEnabled', 'welcomeEnabled', 'splashEnabled']) {
+  for (const key of ['autoInject', 'requestStatus', 'topOverview', 'wallpaperEnabled', 'welcomeEnabled', 'splashEnabled']) {
     el('enhance-' + key).addEventListener('change', e => {
       const msg = key === 'autoInject'
         ? (e.target.checked ? '已开启打开 Codex 自动注入' : '已关闭自动注入')

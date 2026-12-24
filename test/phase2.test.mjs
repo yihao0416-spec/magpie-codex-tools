@@ -19,9 +19,10 @@ import { clearAsset, getAssetFlags, readAssetDataUrl, saveAsset } from '../magpi
 import { createSessionStatsReader, parseSessionJsonl } from '../magpie/session-stats.mjs';
 import { addTask, deleteTask, listProjects, updateTask, upsertProject } from '../magpie/projects.mjs';
 import { createLauncher } from '../magpie/launcher.mjs';
+import { aggregateCodexToday, createOverviewReader, normalizeQuotas, parseUsageCsv } from '../magpie/overview.mjs';
 import { buildExplorerLaunchScript, buildWmiLaunchScript, getRuntimeSource, quoteWinArg } from '../magpie/cdp-client.mjs';
 import { createControls } from '../magpie/controls.mjs';
-import { settingsPathFor } from '../magpie/config.mjs';
+import { readSettings, settingsPathFor } from '../magpie/config.mjs';
 import { createPageServiceHandler } from '../magpie/page-service.mjs';
 
 function makeDb(codexHome, rows) {
@@ -435,6 +436,7 @@ test('page-service authenticates and serves Phase 2 routes end-to-end', async t 
       'splashDurationMs',
       'splashEnabled',
       'theme',
+      'topOverview',
       'wallpaperBlur',
       'wallpaperEnabled',
       'wallpaperOpacity',
@@ -706,5 +708,198 @@ test('launcher uses launchCodex with envOverrides only for isolated instances an
   assert.ok(calls[1].envOverrides?.CODEX_HOME);
   await launcher.stopInstance(custom.id);
   assert.equal(killCount, 0);
+  launcher.stopWatcher();
+});
+
+test('overview parser aggregates codex-only usage, deduplicates shared wallets, and handles partial failures', async t => {
+  const csv = [
+    'time,agent,provider,model,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,reasoning_tokens,cost_usd,duration_ms,ttft_ms,status,error,session',
+    '2026-12-24T10:00:00+08:00,codex,codex666ai,"gpt-6.3,astra",1000,200,0,9000,50,1.25,6000,2000,200,false,s1',
+    '2026-12-24T10:01:00+08:00,codex,cccccc,gpt-6.2-sol,3000,100,0,7000,20,0.75,5000,1000,200,false,s2',
+    '2026-12-24T10:02:00+08:00,codex,cccccc,gpt-6.2-sol,0,0,0,0,0,0,500,0,500,true,s2',
+    '2026-12-24T10:03:00+08:00,antigravity,session-unknown,gemini-4,99999,9999,0,99999,0,99.0,1000,100,200,false,s9',
+  ].join('\r\n') + '\r\n\r\n';
+
+  const rows = parseUsageCsv(csv);
+  assert.equal(rows.length, 4);
+  assert.equal(rows[0].model, 'gpt-6.3,astra');
+
+  const today = aggregateCodexToday(rows, { now: Date.parse('2026-12-24T12:00:00+08:00') });
+  assert.equal(today.calls, 3);
+  assert.equal(today.errorCalls, 1);
+  assert.equal(today.sessionCount, 2);
+  assert.equal(today.uncachedInputTokens, 4000);
+  assert.equal(today.cacheReadTokens, 16000);
+  assert.equal(today.outputTokens, 300);
+  assert.equal(today.reasoningTokens, 70);
+  assert.equal(today.totalTokens, 20300);
+  assert.equal(today.cacheHitPct, 80);
+  assert.equal(today.costUsd, 2.0);
+  assert.equal(today.avgTtftSec, 1.5);
+  assert.equal(today.avgTps, 38); // 300 / ((4000 + 4000) / 1000) = 37.5 -> 38
+  assert.deepEqual(today.providers.map(p => p.id), ['codex666ai', 'cccccc']);
+  assert.equal(today.providers[0].cacheHitPct, 90);
+  assert.equal(today.providers[1].errorCalls, 1);
+  assert.equal(today.models.length, 2);
+
+  const rawQuotas = {
+    data: [
+      { provider: 'stepfun-cn', name: 'StepFun', kind: 'balance', balance: '¥0.00', windows: [] },
+      { provider: 'codex666ai', name: 'codex666ai', kind: 'balance', user: 'gpt', balance: '$241.32', sharedBalance: 'gpt', windows: [], last: true },
+      { provider: 'codex666ai', name: 'codex666ai', kind: 'balance', user: '生图', balance: '$241.32', sharedBalance: 'gpt', windows: [] },
+      { provider: 'cccccc', name: 'cccccc', kind: 'balance', user: 'gpt', balance: '$150.24', sharedBalance: 'gpt', windows: [] },
+      { provider: 'cccccc', name: 'cccccc', kind: 'balance', user: '生图', balance: '$150.24', sharedBalance: 'gpt', windows: [] },
+      { provider: 'codex', name: 'ChatGPT', kind: 'subscription', plan: 'free', user: 'a@b.com', windows: [{ name: '30 days', used: 2, remaining: 98 }] },
+      { provider: 'codex', name: 'ChatGPT', kind: 'subscription', plan: 'plus', user: 'c@d.com', windows: [{ name: '30 days', used: 10, remaining: 90 }] },
+    ],
+  };
+  const quotas = normalizeQuotas(rawQuotas, { activeProviders: ['cccccc', 'codex666ai'] });
+  assert.equal(quotas.filter(q => q.provider === 'codex666ai').length, 1);
+  assert.equal(quotas.filter(q => q.provider === 'cccccc').length, 1);
+  assert.equal(quotas.filter(q => q.provider === 'codex').length, 2);
+  assert.equal(quotas[0].provider, 'cccccc');
+  assert.equal(quotas[1].provider, 'codex666ai');
+  assert.equal(quotas[quotas.length - 1].provider, 'stepfun-cn');
+
+  // Reader caches for TTL, bypasses on force, and survives partial failures.
+  let clock = 1000;
+  let usageCalls = 0;
+  let quotaCalls = 0;
+  let failQuotas = false;
+  const reader = createOverviewReader({
+    getRelayStatus: async () => ({ summary: { enabledCount: 2, bypassedCount: 0, compressed: 5, savedBytes: 4096, originalBytes: 10000 } }),
+    deps: {
+      now: () => clock,
+      ttlMs: 30_000,
+      fetchUsageCsv: async () => { usageCalls += 1; return csv; },
+      fetchQuotas: async () => {
+        quotaCalls += 1;
+        if (failQuotas) throw new Error('quota down');
+        return rawQuotas;
+      },
+    },
+  });
+
+  const first = await reader.read();
+  assert.equal(usageCalls, 1);
+  assert.equal(quotaCalls, 1);
+  assert.equal(first.today.totalTokens, 20300);
+  assert.equal(first.relay.savedBytes, 4096);
+
+  clock += 5_000;
+  await reader.read();
+  assert.equal(usageCalls, 1);
+  assert.equal(quotaCalls, 1);
+
+  failQuotas = true;
+  const forced = await reader.read({ force: true });
+  assert.equal(usageCalls, 2);
+  assert.equal(quotaCalls, 2);
+  assert.equal(forced.quotasError, 'quota down');
+  assert.equal(forced.quotas.length, 5); // kept last good quotas
+  assert.equal(forced.today.totalTokens, 20300);
+
+  // Config default/persist + /api/overview route
+  const dir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-ov-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = settingsPathFor(dir);
+  assert.equal((await readSettings(file)).enhance.topOverview, true);
+
+  const controls = createControls(dir, file);
+  await controls.updateEnhance({ topOverview: false });
+  assert.equal((await readSettings(file)).enhance.topOverview, false);
+
+  const token = 'ov-tok';
+  const handler = createPageServiceHandler({ controls, pageToken: token, overviewReader: reader });
+  assert.equal((await handler(new Request('http://127.0.0.1/api/overview'))).status, 403);
+  const res = await handler(new Request('http://127.0.0.1/api/overview?force=1', {
+    headers: { 'x-magpie-codex-tools': token },
+  }));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.today.calls, 3);
+  assert.equal(usageCalls, 3);
+
+  // CDP runtime sanity checks
+  const src = await getRuntimeSource();
+  for (const needle of [
+    'codex-tools-topbar',
+    'codex-tools-overview-pop',
+    '__codexToolsOverview',
+    'windowControlsOverlay',
+    'refresh_overview',
+    'no-drag',
+  ]) {
+    assert.ok(src.includes(needle), `cdp-runtime.js missing ${needle}`);
+  }
+});
+
+test('launcher startInstance reinjects existing connected bridges and reports refreshed/attached', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-reinject-'));
+  const codexHome = await mkdtemp(path.join(tmpdir(), 'magpie-p2-reinject-home-'));
+  t.after(() => Promise.all([
+    rm(dataDir, { recursive: true, force: true }),
+    rm(codexHome, { recursive: true, force: true }),
+  ]));
+
+  const bridges = [];
+  let targets = [
+    { id: 'w1', type: 'page', url: 'app://-/index.html', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/page/1' },
+  ];
+
+  class FakeBridge {
+    constructor(url) {
+      this.url = url;
+      this.connected = false;
+      this.connectCalls = 0;
+      this.reinjectCalls = 0;
+      bridges.push(this);
+    }
+    async connect() { this.connected = true; this.connectCalls += 1; }
+    async reinject() { this.reinjectCalls += 1; }
+    async pushState() {}
+    async pushActivity() {}
+    async pushStats() {}
+    async pushOverview() {}
+    async notify() {}
+    async close() { this.connected = false; }
+  }
+
+  const launcher = createLauncher({
+    dataDir,
+    codexHome,
+    trashDir: path.join(dataDir, 'trash'),
+    projectsStorePath: path.join(dataDir, 'p.json'),
+    getEnhance: async () => ({ autoInject: false }),
+    deps: {
+      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      listCdpTargets: async port => (port === 9229 ? targets : []),
+      listCodexProcessPids: async () => new Set(),
+      findNormalCodexMainProcess: async () => null,
+      CdpBridge: FakeBridge,
+    },
+  });
+
+  const first = await launcher.startInstance('default');
+  assert.equal(first.attached, true);
+  assert.equal(first.refreshed, true);
+  assert.equal(bridges.length, 1);
+  assert.equal(bridges[0].connectCalls, 1);
+  assert.equal(bridges[0].reinjectCalls, 0);
+
+  // Add a second window and refresh injection: w1 must reinject, w2 must connect.
+  targets = [
+    ...targets,
+    { id: 'w2', type: 'page', url: 'app://-/index.html', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/page/2' },
+  ];
+  const second = await launcher.startInstance('default');
+  assert.equal(second.attached, true);
+  assert.equal(second.refreshed, true);
+  assert.equal(bridges.length, 2);
+  assert.equal(bridges[0].reinjectCalls, 1);
+  assert.equal(bridges[1].connectCalls, 1);
+  assert.equal(bridges[1].reinjectCalls, 0);
+
+  await launcher.stopInstance('default');
   launcher.stopWatcher();
 });
