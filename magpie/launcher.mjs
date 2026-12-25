@@ -5,7 +5,7 @@ import path from 'node:path';
 import { resolveCodexHome } from './codex-config.mjs';
 import {
   CdpBridge as DefaultCdpBridge,
-  findCodexExecutable as defaultFindCodexExecutable,
+  findCodexDesktop as defaultFindCodexDesktop,
   findNormalCodexMainProcess as defaultFindNormalCodexMainProcess,
   launchCodexOutOfProcess as defaultLaunchCodexOutOfProcess,
   listCdpTargets as defaultListCdpTargets,
@@ -18,6 +18,22 @@ import { createSessionStatsReader } from './session-stats.mjs';
 const DEFAULT_PORT = 9229;
 const BASE_ISOLATED_PORT = 9331;
 const SAFE_INSTANCE_ID = /^[a-zA-Z0-9_-]+$/;
+
+function describeMissingLaunchEntry(appxPackage, normalRunning) {
+  if (!appxPackage) {
+    return normalRunning
+      ? '已检测到普通模式 Codex，当前找不到增强启动入口。'
+      : '未检测到 Codex 桌面版。';
+  }
+  const detected = '已检测到 Codex 桌面版（Microsoft Store ' + appxPackage.version + '）。';
+  if (appxPackage.hasLaunchAlias === true) {
+    return detected + '请在 Windows「应用执行别名」中启用 Codex 桌面启动别名，再点击「刷新」。';
+  }
+  if (appxPackage.hasLaunchAlias === false) {
+    return detected + '此版本缺少增强启动所需的桌面别名。请在 Microsoft Store 更新 Codex，再点击「刷新」。';
+  }
+  return detected + '暂时无法读取安装清单。请点击「刷新」重试。';
+}
 
 async function readInstancesFile(filePath) {
   try {
@@ -114,7 +130,7 @@ export function createLauncher({
 } = {}) {
   void trashDir;
   void projectsStorePath;
-  const findCodexExecutable = deps.findCodexExecutable ?? defaultFindCodexExecutable;
+  const findCodexDesktop = deps.findCodexDesktop ?? defaultFindCodexDesktop;
   const listCdpTargets = deps.listCdpTargets ?? defaultListCdpTargets;
   const findNormalCodexMainProcess = deps.findNormalCodexMainProcess ?? defaultFindNormalCodexMainProcess;
   const terminateProcessAndWait = deps.terminateProcessAndWait ?? defaultTerminateProcessAndWait;
@@ -417,7 +433,7 @@ export function createLauncher({
   }
 
   async function status() {
-    const exe = await findCodexExecutable();
+    const { executable, appxPackage } = await findCodexDesktop();
     const defs = await getAllInstanceDefs();
     const instances = await Promise.all(defs.map(async def => {
       const targets = await listCdpTargets(def.port);
@@ -438,11 +454,12 @@ export function createLauncher({
         cdpReady,
       };
     }));
-    const defInst = instances.find(i => i.id === 'default');
     const normalRunning = Boolean(await findNormalCodexMainProcess());
     return {
-      executable: exe,
-      available: Boolean(exe),
+      executable,
+      available: Boolean(executable),
+      desktopDetected: Boolean(executable || appxPackage || normalRunning),
+      launchUnavailableReason: executable ? '' : describeMissingLaunchEntry(appxPackage, normalRunning),
       normalRunning,
       instances,
     };
@@ -459,6 +476,9 @@ export function createLauncher({
       const st = await status();
       return { ...st, attached: Boolean(bridge), refreshed: Boolean(bridge) };
     }
+
+    const { executable, appxPackage } = await findCodexDesktop({ force: true });
+    if (!executable) throw new Error(describeMissingLaunchEntry(appxPackage, false));
 
     if (def.builtin) {
       let normal = await findNormalCodexMainProcess();
@@ -484,9 +504,6 @@ export function createLauncher({
       }
     }
 
-    const exe = await findCodexExecutable({ force: true });
-    if (!exe) throw new Error('未找到 Codex 桌面版可执行文件（OpenAI.Codex）。');
-
     const args = [
       `--user-data-dir=${def.userDataDir}`,
       `--remote-debugging-port=${def.port}`,
@@ -500,7 +517,7 @@ export function createLauncher({
       await seedCdpProfileIfEmpty(def.userDataDir);
     }
 
-    const launched = await launchCodex({ exe, args, envOverrides });
+    const launched = await launchCodex({ exe: executable, args, envOverrides });
     if (launched?.child) trackChild(def.id, launched.child);
 
     const bridge = await waitAndAttach(def.id, def.port, attachTimeoutMs);

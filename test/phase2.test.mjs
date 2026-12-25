@@ -26,7 +26,7 @@ import {
   buildExplorerLaunchScript,
   buildLaunchHelperScript,
   buildWmiLaunchScript,
-  findCodexExecutable,
+  findCodexDesktop,
   getRuntimeSource,
   isMainCodexExecutable,
   isProtectedWindowsAppsPath,
@@ -98,7 +98,7 @@ test('launcher creates and deletes isolated B5 instances with config.toml', asyn
     trashDir: path.join(dataDir, 'trash'),
     projectsStorePath: path.join(dataDir, 'p.json'),
     deps: {
-      findCodexExecutable: async () => null,
+      findCodexDesktop: async () => ({ executable: null, appxPackage: null }),
       listCdpTargets: async () => [],
       findNormalCodexMainProcess: async () => null,
     },
@@ -510,7 +510,7 @@ test('launcher watcher is passive and status reports concurrent normal Codex', a
     }),
     deps: {
       attachTimeoutMs: 500,
-      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      findCodexDesktop: async () => ({ executable: 'C:\\Codex\\ChatGPT.exe', appxPackage: null }),
       listCdpTargets: async () => (cdpOpen ? [{ type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' }] : []),
       findNormalCodexMainProcess: async () => normalProc,
       terminateProcessAndWait: async pid => { terminated.push(pid); normalProc = null; return true; },
@@ -572,7 +572,7 @@ test('launcher explicit restart closes every normal instance and launches once',
     }),
     deps: {
       attachTimeoutMs: 500,
-      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      findCodexDesktop: async () => ({ executable: 'C:\\Codex\\ChatGPT.exe', appxPackage: null }),
       listCdpTargets: async () => (cdpOpen ? [{ type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' }] : []),
       findNormalCodexMainProcess: async () => normals[0] || null,
       terminateProcessAndWait: async pid => {
@@ -656,7 +656,7 @@ test('launcher serializes concurrent start requests for one instance', async t =
     }),
     deps: {
       attachTimeoutMs: 500,
-      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      findCodexDesktop: async () => ({ executable: 'C:\\Codex\\ChatGPT.exe', appxPackage: null }),
       listCdpTargets: async () => (cdpOpen ? [{ id: 'w1', type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/1' }] : []),
       findNormalCodexMainProcess: async () => normals[0] || null,
       terminateProcessAndWait: async pid => {
@@ -714,7 +714,7 @@ test('launcher attaches independent CdpBridge instances to multiple app:// targe
     projectsStorePath: path.join(dataDir, 'p.json'),
     getEnhance: async () => ({ autoInject: true }),
     deps: {
-      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      findCodexDesktop: async () => ({ executable: 'C:\\Codex\\ChatGPT.exe', appxPackage: null }),
       listCdpTargets: async () => targets,
       listCodexProcessPids: async () => new Set(),
       findNormalCodexMainProcess: async () => null,
@@ -762,7 +762,7 @@ test('packaged Codex discovery selects the main execution alias and rejects help
   assert.match(buildAppxDiscoveryScript(), /windows\.appExecutionAlias/);
   assert.match(buildAppxDiscoveryScript(), /ExecutionAlias/);
 
-  const records = parseAppxDiscoveryOutput('\uFEFF' + JSON.stringify([
+  const aliases = [
     {
       applicationId: 'App', appListEntry: '', appExecutable: 'app/ChatGPT.exe',
       extensionExecutable: '', effectiveExecutable: 'app/ChatGPT.exe', category: 'windows.appExecutionAlias',
@@ -785,13 +785,14 @@ test('packaged Codex discovery selects the main execution alias and rejects help
       effectiveExecutable: 'app/resources/codex-command-runner.exe',
       category: 'windows.appExecutionAlias', alias: 'codex-core-command-runner.exe',
     },
-  ]));
-  assert.equal(records.length, 4);
+  ];
+  const registration = parseAppxDiscoveryOutput('\uFEFF' + JSON.stringify({ version: '26.1218.6710.0', aliases }));
+  assert.deepEqual(registration, { version: '26.1218.6710.0', aliases });
 
   const localAppData = 'C:\\Users\\张 三\\AppData\\Local';
   const expected = path.win32.join(localAppData, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
   assert.equal(
-    selectCodexExecutionAlias(records, { localAppData, exists: candidate => candidate === expected }),
+    selectCodexExecutionAlias(registration.aliases, { localAppData, exists: candidate => candidate === expected }),
     expected,
   );
 
@@ -806,9 +807,9 @@ test('packaged Codex discovery selects the main execution alias and rejects help
   );
 
   const unsafe = [
-    { ...records[1], effectiveExecutable: 'app/ChatGPT.exe' },
-    { ...records[2], effectiveExecutable: 'app/ChatGPT.exe' },
-    { ...records[3], effectiveExecutable: 'app/ChatGPT.exe' },
+    { ...aliases[1], effectiveExecutable: 'app/ChatGPT.exe' },
+    { ...aliases[2], effectiveExecutable: 'app/ChatGPT.exe' },
+    { ...aliases[3], effectiveExecutable: 'app/ChatGPT.exe' },
     { alias: '..\\evil.exe', effectiveExecutable: 'app/ChatGPT.exe' },
     { alias: 'evil.bat', effectiveExecutable: 'app/ChatGPT.exe' },
     { alias: 'desktop-helper.exe', effectiveExecutable: 'app/resources/helper.exe' },
@@ -864,12 +865,17 @@ test('Windows launch entry guards, path helpers, and the helper launch script ar
   assert.match(explorerHelper, /ShellExecute\('C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe', '.*launch helper\.ps1.*', .+, 0\)/);
 });
 
-test('findCodexExecutable prefers the packaged alias and falls back to standalone installs', async () => {
+test('findCodexDesktop prefers the packaged alias and falls back to standalone installs', async () => {
   const home = 'D:\\Users\\张 三';
   const localAppData = 'D:\\Users\\张 三\\AppData\\Local';
   const alias = path.win32.join(localAppData, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
+  const version = '26.1218.6710.0';
+  const registration = { version, aliases: [{
+    applicationId: 'App', appExecutable: 'app/ChatGPT.exe', effectiveExecutable: 'app/ChatGPT.exe',
+    alias: 'chatgpt-desktop.exe',
+  }] };
   const calls = [];
-  const packaged = await findCodexExecutable({
+  const packaged = await findCodexDesktop({
     force: true,
     deps: {
       platform: 'win32',
@@ -878,19 +884,16 @@ test('findCodexExecutable prefers the packaged alias and falls back to standalon
       existsSync: candidate => candidate === alias,
       runPowerShell: async (script, exe) => {
         calls.push({ script, exe });
-        return JSON.stringify([{
-          applicationId: 'App', appExecutable: 'app/ChatGPT.exe', effectiveExecutable: 'app/ChatGPT.exe',
-          alias: 'chatgpt-desktop.exe',
-        }]);
+        return JSON.stringify(registration);
       },
     },
   });
-  assert.equal(packaged, alias);
+  assert.deepEqual(packaged, { executable: alias, appxPackage: { version, hasLaunchAlias: true } });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].exe, 'D:\\WinNT\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
 
   const standalone = path.win32.join(localAppData, 'Programs', 'Codex', 'Codex.exe');
-  const fallback = await findCodexExecutable({
+  const fallback = await findCodexDesktop({
     force: true,
     deps: {
       platform: 'win32',
@@ -899,21 +902,64 @@ test('findCodexExecutable prefers the packaged alias and falls back to standalon
       runPowerShell: async () => { throw new Error('Appx unavailable'); },
     },
   });
-  assert.equal(fallback, standalone);
+  assert.deepEqual(fallback, { executable: standalone, appxPackage: null });
 
-  const unreachable = await findCodexExecutable({
+  const unreachable = await findCodexDesktop({
     force: true,
     deps: {
       platform: 'win32',
       env: { SystemRoot: 'C:\\Windows', LOCALAPPDATA: localAppData },
       existsSync: candidate => isProtectedWindowsAppsPath(candidate),
-      runPowerShell: async () => JSON.stringify([{
-        applicationId: 'App', appExecutable: 'app/ChatGPT.exe', effectiveExecutable: 'app/ChatGPT.exe',
-        alias: 'chatgpt-desktop.exe',
-      }]),
+      runPowerShell: async () => JSON.stringify(registration),
     },
   });
-  assert.equal(unreachable, null);
+  assert.deepEqual(unreachable, { executable: null, appxPackage: { version, hasLaunchAlias: true } });
+});
+
+test('findCodexDesktop recognizes Store packages whose launch aliases are only for helpers', async () => {
+  const version = '26.1013.4894.0';
+  const desktop = await findCodexDesktop({
+    force: true,
+    deps: {
+      platform: 'win32',
+      env: { LOCALAPPDATA: 'C:\\Users\\test\\AppData\\Local' },
+      existsSync: candidate => candidate.endsWith('codex-chrome-native-host.exe'),
+      runPowerShell: async () => JSON.stringify({
+        version,
+        aliases: [{
+          applicationId: 'App',
+          appExecutable: 'app/ChatGPT.exe',
+          effectiveExecutable: 'app/resources/plugins/chrome/extension-host.exe',
+          alias: 'codex-chrome-native-host.exe',
+        }],
+      }),
+    },
+  });
+  assert.deepEqual(desktop, { executable: null, appxPackage: { version, hasLaunchAlias: false } });
+});
+
+test('launcher reports an installed Store desktop without a launch alias and leaves the running process alone', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'magpie-p2-store-desktop-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const launcher = createLauncher({
+    dataDir,
+    codexHome: dataDir,
+    deps: {
+      findCodexDesktop: async () => ({
+        executable: null,
+        appxPackage: { version: '26.1013.4894.0', hasLaunchAlias: false },
+      }),
+      listCdpTargets: async () => [],
+      findNormalCodexMainProcess: async () => ({ pid: 123 }),
+      terminateProcessAndWait: async () => assert.fail('the running desktop must not be stopped'),
+    },
+  });
+
+  const status = await launcher.status();
+  assert.equal(status.desktopDetected, true);
+  assert.equal(status.available, false);
+  assert.match(status.launchUnavailableReason, /26\.1013\.4894\.0.*Microsoft Store.*更新/);
+  await assert.rejects(launcher.startInstance('default', { restart: true }), /Microsoft Store.*更新/);
 });
 
 test('launcher uses launchCodex with envOverrides only for isolated instances and stopInstance never kills', async t => {
@@ -945,7 +991,7 @@ test('launcher uses launchCodex with envOverrides only for isolated instances an
     getEnhance: async () => ({ autoInject: false }),
     deps: {
       attachTimeoutMs: 500,
-      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      findCodexDesktop: async () => ({ executable: 'C:\\Codex\\ChatGPT.exe', appxPackage: null }),
       listCdpTargets: async port => (port === cdpPortOpen ? [{ id: 'w1', type: 'page', url: 'app://-/index.html', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/page/1` }] : []),
       listCodexProcessPids: async () => new Set(),
       findNormalCodexMainProcess: async () => null,
@@ -1136,7 +1182,7 @@ test('launcher startInstance reinjects existing connected bridges and reports re
     projectsStorePath: path.join(dataDir, 'p.json'),
     getEnhance: async () => ({ autoInject: false }),
     deps: {
-      findCodexExecutable: async () => 'C:\\Codex\\ChatGPT.exe',
+      findCodexDesktop: async () => ({ executable: 'C:\\Codex\\ChatGPT.exe', appxPackage: null }),
       listCdpTargets: async port => (port === 9229 ? targets : []),
       listCodexProcessPids: async () => new Set(),
       findNormalCodexMainProcess: async () => null,

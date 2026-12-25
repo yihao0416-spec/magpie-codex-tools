@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const runtimeFile = fileURLToPath(new URL('./cdp-runtime.js', import.meta.url));
-let cachedExe = null;
+let cachedDesktop = null;
 
 function targetExists(target) {
   try {
@@ -70,16 +70,19 @@ export function isMainCodexExecutable(value) {
 export function buildAppxDiscoveryScript() {
   return [
     '$ErrorActionPreference = "Stop"',
+    '$ProgressPreference = "SilentlyContinue"',
     '$pkg = Get-AppxPackage -Name "OpenAI.Codex" | Select-Object -First 1',
-    'if ($null -eq $pkg -or [string]::IsNullOrWhiteSpace($pkg.InstallLocation)) { Write-Output "[]"; exit 0 }',
+    'if ($null -eq $pkg) { Write-Output "null"; exit 0 }',
+    '$package = @{ version = [string]$pkg.Version; aliases = $null }',
     '$manifest = $null',
     'try {',
     '  $manifestPath = Join-Path $pkg.InstallLocation "AppxManifest.xml"',
     '  if (Test-Path -LiteralPath $manifestPath) { [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw }',
     '} catch { $manifest = $null }',
     'if ($null -eq $manifest) {',
-    '  try { $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName } catch { Write-Output "[]"; exit 0 }',
+    '  try { $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName } catch {}',
     '}',
+    'if ($null -eq $manifest) { ConvertTo-Json -InputObject $package -Compress; exit 0 }',
     '$records = @()',
     'foreach ($app in @($manifest.SelectNodes("//*[local-name()=\'Application\']"))) {',
     '  $appExe = [string]$app.GetAttribute("Executable")',
@@ -96,8 +99,6 @@ export function buildAppxDiscoveryScript() {
     '      $alias = [string]$node.GetAttribute("Alias")',
     '      if (-not $alias) { continue }',
     '      $records += [pscustomobject]@{',
-    '        packageFamilyName = [string]$pkg.PackageFamilyName',
-    '        version = [string]$pkg.Version',
     '        applicationId = $appId',
     '        appListEntry = $listEntry',
     '        appExecutable = $appExe',
@@ -109,16 +110,23 @@ export function buildAppxDiscoveryScript() {
     '    }',
     '  }',
     '}',
-    'ConvertTo-Json -InputObject @($records) -Depth 5 -Compress',
+    '$package.aliases = $records',
+    'ConvertTo-Json -InputObject $package -Depth 5 -Compress',
   ].join('\n');
 }
 
 export function parseAppxDiscoveryOutput(stdout) {
   const text = String(stdout ?? '').replace(/^\uFEFF/, '').trim();
-  if (!text) return [];
+  if (!text) return null;
   const parsed = JSON.parse(text);
-  if (Array.isArray(parsed)) return parsed;
-  return parsed && typeof parsed === 'object' ? [parsed] : [];
+  if (typeof parsed?.version !== 'string') return null;
+  return { version: parsed.version, aliases: Array.isArray(parsed.aliases) ? parsed.aliases : null };
+}
+
+function isMainExecutionAlias(record) {
+  const alias = record?.alias;
+  const executable = record?.effectiveExecutable ?? record?.extensionExecutable ?? record?.appExecutable ?? record?.executable;
+  return isSafeExecutionAlias(alias) && !isAuxiliaryExecutionAlias(alias) && isMainCodexExecutable(executable);
 }
 
 function executionAliasRank(record) {
@@ -135,11 +143,8 @@ export function selectCodexExecutionAlias(records, { localAppData = windowsLocal
   if (!localAppData || !Array.isArray(records)) return null;
   const candidates = new Map();
   for (const record of records) {
-    if (!record || typeof record !== 'object') continue;
-    const alias = typeof record.alias === 'string' ? record.alias : '';
-    if (!isSafeExecutionAlias(alias) || isAuxiliaryExecutionAlias(alias)) continue;
-    const effective = record.effectiveExecutable ?? record.extensionExecutable ?? record.appExecutable ?? record.executable;
-    if (!isMainCodexExecutable(effective)) continue;
+    if (!isMainExecutionAlias(record)) continue;
+    const { alias } = record;
     const candidate = path.win32.join(localAppData, 'Microsoft', 'WindowsApps', alias);
     if (isProtectedWindowsAppsPath(candidate)) continue;
     if (!exists(candidate)) continue;
@@ -154,8 +159,9 @@ export function selectCodexExecutionAlias(records, { localAppData = windowsLocal
   return list.length ? list[0].path : null;
 }
 
-export async function findCodexExecutable({ force = false, deps = {} } = {}) {
+export async function findCodexDesktop({ force = false, deps = {} } = {}) {
   const platform = deps.platform ?? process.platform;
+  if (platform !== 'win32') return { executable: null, appxPackage: null };
   const env = deps.env ?? process.env;
   const homeDir = typeof deps.homedir === 'function' ? deps.homedir() : (deps.homedir ?? homedir());
   const exists = deps.existsSync ?? targetExists;
@@ -169,32 +175,31 @@ export async function findCodexExecutable({ force = false, deps = {} } = {}) {
   });
   const localAppData = windowsLocalAppData(env, homeDir);
 
-  if (cachedExe && !force && !isProtectedWindowsAppsPath(cachedExe) && exists(cachedExe)) return cachedExe;
-  cachedExe = null;
-  if (platform !== 'win32') return null;
+  if (!force && cachedDesktop && exists(cachedDesktop.executable)) return cachedDesktop;
+  cachedDesktop = null;
 
-  let records = null;
+  let registration = null;
   try {
-    records = parseAppxDiscoveryOutput(await runPowerShell(buildAppxDiscoveryScript(), windowsPowerShellPath(env)));
+    registration = parseAppxDiscoveryOutput(await runPowerShell(buildAppxDiscoveryScript(), windowsPowerShellPath(env)));
   } catch {}
-  if (Array.isArray(records) && records.length > 0) {
-    const alias = selectCodexExecutionAlias(records, { localAppData, exists });
-    if (alias && !isProtectedWindowsAppsPath(alias) && exists(alias)) {
-      cachedExe = alias;
-      return alias;
-    }
-  }
+  const appxPackage = registration && {
+    version: registration.version,
+    hasLaunchAlias: registration.aliases?.some(isMainExecutionAlias) ?? null,
+  };
+  let executable = selectCodexExecutionAlias(registration?.aliases, { localAppData, exists });
 
-  if (localAppData) {
+  if (!executable && localAppData) {
     for (const rel of [['Programs', 'Codex', 'Codex.exe'], ['Programs', 'ChatGPT', 'ChatGPT.exe']]) {
       const candidate = path.win32.join(localAppData, ...rel);
       if (!isProtectedWindowsAppsPath(candidate) && exists(candidate)) {
-        cachedExe = candidate;
-        return candidate;
+        executable = candidate;
+        break;
       }
     }
   }
-  return null;
+  const desktop = { executable, appxPackage };
+  if (executable) cachedDesktop = desktop;
+  return desktop;
 }
 
 export async function getRuntimeSource() {

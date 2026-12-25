@@ -367,28 +367,26 @@
     const cdpActive = Boolean(def?.connected || def?.cdpReady);
     defaultNeedsRestart = false;
     defaultConnected = Boolean(def?.connected);
-    if (!data.available) {
-      meta.textContent = '未检测到 OpenAI.Codex 桌面版可执行文件。';
-      launchBtn.disabled = true;
+    launchBtn.disabled = !cdpActive && !data.available;
+    if (def?.connected) {
+      meta.textContent = '主实例已注入（端口 ' + def.port + '），点击可刷新注入状态。';
+      launchBtn.textContent = '刷新注入';
+    } else if (def?.cdpReady) {
+      meta.textContent = '检测到调试端口 ' + def.port + ' 已开启，点击可重新连接注入。';
+      launchBtn.textContent = '连接并注入';
+    } else if (!data.available) {
+      meta.textContent = data.launchUnavailableReason || '未检测到 Codex 桌面版。';
+      launchBtn.textContent = '一键启动 Codex';
+    } else if (data.normalRunning) {
+      defaultNeedsRestart = true;
+      meta.textContent = '检测到普通模式 Codex。插件不会自动重启它；点击此按钮才会关闭普通实例，再以增强模式重新打开。';
+      launchBtn.textContent = '重启并注入';
     } else {
-      launchBtn.disabled = false;
-      if (def?.connected) {
-        meta.textContent = '主实例已注入（端口 ' + def.port + '），点击可刷新注入状态。';
-        launchBtn.textContent = '刷新注入';
-      } else if (def?.running && def?.cdpReady) {
-        meta.textContent = '检测到调试端口 ' + def.port + ' 已开启，点击可重新连接注入。';
-        launchBtn.textContent = '连接并注入';
-      } else if (data.normalRunning) {
-        defaultNeedsRestart = true;
-        meta.textContent = '检测到普通模式 Codex。插件不会自动重启它；点击此按钮才会关闭普通实例，再以增强模式重新打开。';
-        launchBtn.textContent = '重启并注入';
-      } else {
-        meta.textContent = '点击后会以增强模式启动 Codex；请避免同时再从系统入口打开一份，以免出现两个独立窗口。';
-        launchBtn.textContent = '立即启动 Codex';
-      }
-      if (cdpActive && data.normalRunning) {
-        meta.textContent += ' 同时检测到普通模式 Codex：两个窗口使用不同配置，请关闭不需要的一个。';
-      }
+      meta.textContent = '点击后会以增强模式启动 Codex；请避免同时再从系统入口打开一份，以免出现两个独立窗口。';
+      launchBtn.textContent = '立即启动 Codex';
+    }
+    if (cdpActive && data.normalRunning) {
+      meta.textContent += ' 同时检测到普通模式 Codex：两个窗口使用不同配置，请关闭不需要的一个。';
     }
 
     const box = el('instances-list');
@@ -419,6 +417,7 @@
       startBtn.type = 'button';
       startBtn.className = 'btn btn-ghost';
       startBtn.textContent = inst.connected ? '刷新注入' : '启动';
+      startBtn.disabled = !data.available && !inst.connected && !inst.cdpReady;
       startBtn.addEventListener('click', () => startInstance(inst.id));
       actions.appendChild(startBtn);
       if (inst.running) {
