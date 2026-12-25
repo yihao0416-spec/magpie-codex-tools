@@ -285,6 +285,8 @@ test('serves the redesigned six-tab application with a per-start marker', async 
   assert.match(html, /id="sessions-list"/);
   assert.match(html, /id="cleanup-list"/);
   assert.match(html, /id="enhance-requestStatus"/);
+  assert.match(html, /id="compression-rebind"/);
+  assert.match(html, /id="compression-reset-stats"/);
   assert.match(html, /id="enhance-wallpaperEnabled"/);
   assert.match(html, /id="enhance-welcomeEnabled"/);
   assert.match(html, /id="enhance-splashEnabled"/);
@@ -295,4 +297,51 @@ test('serves the redesigned six-tab application with a per-start marker', async 
   assert.doesNotMatch(html, /id="effort-group"/);
   assert.doesNotMatch(html, /id="codex-plugins-list"/);
   assert.doesNotMatch(html, /enhance-sidebarColors|enhance-stepwiseChips|enhance-turnRewind|enhance-chips|rewind-drawer/);
+});
+
+test('compression rebind and reset-stats endpoints delegate cleanly to controls/relay', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'magpie-cfg-rebind-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = settingsPathFor(dir);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({ compression: true, compressionProviders: ['codex666ai', 'cccccc'], usage: false }));
+  const applyCalls = [];
+  let resetCalls = 0;
+  let compressedCount = 3;
+  const relay = {
+    async apply(target, opts) { applyCalls.push({ target, opts }); return ['codex666ai', 'cccccc']; },
+    async resetStats() { resetCalls += 1; compressedCount = 0; },
+    async status() {
+      return {
+        routes: [],
+        last: null,
+        summary: { enabledCount: 2, requests: compressedCount, compressed: compressedCount, originalBytes: compressedCount * 2000, sentBytes: compressedCount * 200, savedBytes: compressedCount * 1800 },
+        running: true,
+      };
+    },
+  };
+  const controls = createControls(dir, file, relay, { status: 'off', async apply() {} });
+  await controls.restore();
+  assert.equal(applyCalls[0].opts?.tolerateUnsupported, true);
+  assert.equal(Boolean(applyCalls[0].opts?.rebind), false);
+
+  const token = 'cmp-tok';
+  const handler = createPageServiceHandler({ controls, pageToken: token });
+
+  assert.equal((await handler(new Request('http://127.0.0.1/api/compression/rebind', { method: 'POST' }))).status, 403);
+  const reb = await handler(new Request('http://127.0.0.1/api/compression/rebind', {
+    method: 'POST', headers: { 'x-magpie-codex-tools': token },
+  }));
+  assert.equal(reb.status, 200);
+  assert.equal(applyCalls.length, 2);
+  assert.deepEqual(applyCalls[1].target, ['codex666ai', 'cccccc']);
+  assert.equal(applyCalls[1].opts?.rebind, true);
+  assert.equal(applyCalls[1].opts?.tolerateUnsupported, true);
+
+  const rst = await handler(new Request('http://127.0.0.1/api/compression/reset-stats', {
+    method: 'POST', headers: { 'x-magpie-codex-tools': token },
+  }));
+  assert.equal(rst.status, 200);
+  assert.equal(resetCalls, 1);
+  assert.equal((await rst.json()).summary.compressed, 0);
 });

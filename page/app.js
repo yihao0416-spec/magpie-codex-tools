@@ -131,11 +131,11 @@
   function routeSubtitle(route) {
     if (!route.supported && !route.attached) return { text: route.reason || '当前配置不支持压缩', warn: false };
     if (route.enabled && route.active) {
-      if (route.plain) return { text: '已自动回退到普通 JSON', warn: false };
+      if (route.plain) return { text: '上游不支持 Zstd，已自动回退到普通 JSON', warn: false };
       const parts = [];
       if (route.stats?.compressed > 0 && route.stats.originalBytes > 0) {
         const pct = Math.round(100 * route.stats.savedBytes / route.stats.originalBytes);
-        parts.push('累计省流 ' + formatBytes(route.stats.savedBytes) + ' (' + pct + '%)');
+        parts.push('累计压缩 ' + route.stats.compressed + ' 次 · 省流 ' + formatBytes(route.stats.savedBytes) + ' (' + pct + '%)');
       }
       if (route.last) {
         const last = route.last.encoding === 'zstd'
@@ -323,6 +323,37 @@
   }
 
   widgetSwitches.forEach(input => input.addEventListener('change', () => syncConfig({ key: input.id, value: input.checked })));
+
+  el('compression-rebind').addEventListener('click', async () => {
+    if (saving) return;
+    const btn = el('compression-rebind');
+    btn.disabled = true;
+    setStatusChip('正在重新接入…', 'busy');
+    showError('');
+    try {
+      const res = await api('api/compression/rebind', { method: 'POST', timeout: 60000 });
+      renderConfig(res);
+      showToast('已重置故障粘滞状态并接入本地压缩端口');
+    } catch (err) {
+      showError(err.message);
+      setStatusChip('操作失败', 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  el('compression-reset-stats').addEventListener('click', async () => {
+    const btn = el('compression-reset-stats');
+    btn.disabled = true;
+    try {
+      renderConfig(await api('api/compression/reset-stats', { method: 'POST' }));
+      showToast('已清零压缩统计');
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   /* ---------- Launcher & B5 & B4 & B1 ---------- */
   let defaultNeedsRestart = false;

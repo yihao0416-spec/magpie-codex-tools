@@ -105,6 +105,18 @@ export function createPageServiceHandler({ controls, pageToken, ready = Promise.
         catch (error) { return json({ error: error.message }, 409); }
       }
 
+      if (url.pathname === '/api/compression/rebind' && request.method === 'POST') {
+        const pending = queue.then(() => controls.rebindCompression());
+        queue = pending.catch(() => {});
+        try { return json(await pending); }
+        catch (error) { return json({ error: error.message || '重新接入本地压缩端口失败。' }, 409); }
+      }
+
+      if (url.pathname === '/api/compression/reset-stats' && request.method === 'POST') {
+        try { return json(await controls.resetCompressionStats()); }
+        catch (error) { return json({ error: error.message || '清零统计失败。' }, 500); }
+      }
+
       if (url.pathname === '/api/enhance' && request.method === 'PUT') {
         try {
           const data = await readJsonBody(request, 32768);

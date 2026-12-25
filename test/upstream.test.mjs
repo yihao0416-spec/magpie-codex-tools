@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { createRelayHandler, extractContextBreakdown, relayController } from '../magpie/relay.mjs';
@@ -345,5 +349,92 @@ test('relayController bypasses after 2 consecutive connect failures and ignores 
   const st = await ctrl.status();
   assert.equal(st.routes[0].attached, false);
   assert.ok(st.routes[0].bypassed);
+  ctrl.drain();
+});
+
+test('relayController persists compression stats across restarts and supports sticky rebind', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'magpie-relay-stats-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const statsFile = path.join(dir, 'plugin-data', 'relay-stats.json');
+
+  const routes = [
+    { id: 'codex666ai', name: 'codex666ai', base: 'https://c.example/v1', attached: true, supported: true, reason: '' },
+    { id: 'cccccc', name: 'cccccc', base: 'https://d.example/v1', attached: false, supported: true, reason: '' },
+  ];
+  const rebound = [];
+  let serverFetch;
+
+  const makeCtrl = () => relayController(dir, {
+    deps: {
+      statsFile,
+      read: async () => structuredClone(routes),
+      update: async (route, on) => { routes.find(r => r.id === route.id).attached = on; },
+      rebind: async route => { rebound.push(route.id); },
+      serve: fn => { serverFetch = fn; return { stop() {} }; },
+      compress: zstdCompressSync,
+      fetcher: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }),
+    },
+  });
+
+  const c1 = makeCtrl();
+  // Startup restore with rebind:true resets already-attached routes and skips unattached ones (which go through update).
+  await c1.apply(['codex666ai', 'cccccc'], { rebind: true });
+  assert.deepEqual(rebound, ['codex666ai']);
+  assert.equal(routes[1].attached, true);
+
+  const res = await serverFetch(new Request('http://127.0.0.1:43178/codex666ai/v1/responses', largeRequest));
+  assert.equal(res.status, 200);
+  await res.text();
+
+  rebound.length = 0;
+  await c1.rebind(['codex666ai']);
+  assert.deepEqual(rebound, ['codex666ai']);
+
+  // Flush persisted stats via drain(), then verify a fresh controller reloads them.
+  c1.drain();
+  assert.equal(existsSync(statsFile), true);
+  const disk = JSON.parse(await readFile(statsFile, 'utf8'));
+  assert.equal(disk.statsByRoute.codex666ai.compressed, 1);
+
+  const c2 = makeCtrl();
+  const st2 = await c2.status();
+  assert.equal(st2.summary.compressed, 1);
+  assert.ok(st2.summary.savedBytes > 0);
+  assert.equal(st2.routes.find(r => r.id === 'codex666ai').last.encoding, 'zstd');
+
+  await c2.resetStats();
+  const st3 = await c2.status();
+  assert.equal(st3.summary.compressed, 0);
+  assert.equal(st3.summary.savedBytes, 0);
+  assert.equal(st3.last, null);
+  c2.drain();
+});
+
+test('relayController tolerateUnsupported activates valid routes and default rebind does detach then reattach', async () => {
+  const routes = [
+    { id: 'codex666ai', name: 'codex666ai', base: 'https://c.example/v1', attached: true, supported: true, reason: '' },
+    { id: 'broken', name: 'broken', base: '', attached: true, supported: false, reason: '仅支持 HTTPS /v1 接口' },
+  ];
+  const ops = [];
+  const ctrl = relayController('unused', {
+    deps: {
+      statsFile: null,
+      read: async () => structuredClone(routes),
+      update: async (route, on) => {
+        ops.push([route.id, on]);
+        routes.find(r => r.id === route.id).attached = on;
+      },
+      serve: () => ({ stop() {} }),
+      compress: zstdCompressSync,
+    },
+  });
+
+  const enabled = await ctrl.apply(['codex666ai', 'broken'], { tolerateUnsupported: true });
+  assert.deepEqual(enabled, ['codex666ai']);
+  assert.equal((await ctrl.status()).summary.enabledCount, 1);
+
+  await ctrl.rebind(['codex666ai']);
+  assert.deepEqual(ops, [['codex666ai', false], ['codex666ai', true]]);
+  assert.equal(routes[0].attached, true);
   ctrl.drain();
 });

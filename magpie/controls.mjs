@@ -10,7 +10,7 @@ export function createControls(directory, path, relay = relayController(director
     const settings = await readSettings(path);
     try {
       if (settings.compressionProviders === null && settings.compression) {
-        const applied = await relay.apply(null);
+        const applied = await relay.apply(null, { tolerateUnsupported: true });
         if (Array.isArray(applied)) {
           await writeSettings(path, {
             ...settings,
@@ -19,7 +19,7 @@ export function createControls(directory, path, relay = relayController(director
           }).catch(() => {});
         }
       } else {
-        await relay.apply(settings.compressionProviders);
+        await relay.apply(settings.compressionProviders, { tolerateUnsupported: true });
       }
     } catch (error) { warnings.compression = error.message; }
     if (widget && typeof widget.apply === 'function') {
@@ -150,5 +150,26 @@ export function createControls(directory, path, relay = relayController(director
     return state();
   }
 
-  return { restore, state, change, updateEnhance };
+  async function rebindCompression() {
+    const settings = await readSettings(path);
+    let target;
+    if (Array.isArray(settings.compressionProviders) && settings.compressionProviders.length > 0) {
+      target = settings.compressionProviders;
+    } else if (settings.compressionProviders === null && settings.compression) {
+      target = null;
+    } else {
+      const transport = await relay.status().catch(() => ({ routes: [] }));
+      target = transport.routes.filter(r => r.attached && r.supported).map(r => r.id);
+    }
+    await relay.apply(target, { rebind: true, tolerateUnsupported: true });
+    delete warnings.compression;
+    return state();
+  }
+
+  async function resetCompressionStats() {
+    await relay.resetStats?.();
+    return state();
+  }
+
+  return { restore, state, change, updateEnhance, rebindCompression, resetCompressionStats };
 }

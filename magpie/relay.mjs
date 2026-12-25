@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { VALID_PROVIDER_ID } from './config.mjs';
 import { extractModelFromBody, extractSessionIdFromBody, parseSseChunk, shortModelName } from './activity.mjs';
 import { createUpstreamFetch } from './upstream.mjs';
@@ -75,10 +75,14 @@ export async function readRoutes(directory) {
   return routes;
 }
 
-async function setEndpoint(route, attach) {
+function magpieCommand() {
   const exe = process.env.MAGPIE_EXE;
   const consoleExe = exe && path.join(path.dirname(exe), 'magpie.com');
-  const command = consoleExe && existsSync(consoleExe) ? consoleExe : (exe || 'magpie');
+  return consoleExe && existsSync(consoleExe) ? consoleExe : (exe || 'magpie');
+}
+
+async function setEndpoint(route, attach) {
+  const command = magpieCommand();
   const target = attach ? route.local : route.base;
   try {
     await execute(command, ['provider', 'set', route.id, 'responses=' + target,
@@ -392,6 +396,16 @@ async function defaultProbeUpstream(base) {
 export function relayController(directory, { onActivityChange, deps = {} } = {}) {
   const read = deps.read ?? (() => readRoutes(directory));
   const update = deps.update ?? setEndpoint;
+  const rebindRoute = deps.rebind ?? (async route => {
+    // Crash-safe detach -> reattach: never clear addresses while responses points at localhost.
+    await update(route, false);
+    await update(route, true);
+  });
+  const statsFile = deps.statsFile === null
+    ? ''
+    : (deps.statsFile || (typeof directory === 'string' && path.isAbsolute(directory)
+      ? path.join(directory, 'plugin-data', 'relay-stats.json')
+      : ''));
   const serve = deps.serve ?? (fetchFn => Bun.serve({
     hostname: '127.0.0.1',
     port: relayPort,
@@ -533,6 +547,108 @@ export function relayController(directory, { onActivityChange, deps = {} } = {})
     }
   };
   const emptyStats = () => ({ requests: 0, compressed: 0, skipped: 0, originalBytes: 0, sentBytes: 0, savedBytes: 0 });
+  const toCount = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.trunc(Number(v)) : 0);
+  let statsTimer = null;
+  let statsDirty = false;
+  let statsWriting = false;
+
+  const sanitizeStats = src => {
+    const s = emptyStats();
+    if (!src || typeof src !== 'object') return s;
+    s.requests = toCount(src.requests);
+    s.compressed = toCount(src.compressed);
+    s.skipped = toCount(src.skipped);
+    s.originalBytes = toCount(src.originalBytes);
+    s.sentBytes = toCount(src.sentBytes);
+    s.savedBytes = toCount(src.savedBytes);
+    return s;
+  };
+
+  const sanitizeLast = src => {
+    if (!src || typeof src !== 'object' || typeof src.id !== 'string') return null;
+    return {
+      id: src.id,
+      encoding: src.encoding === 'zstd' ? 'zstd' : 'identity',
+      status: toCount(src.status),
+      original: toCount(src.original),
+      sent: toCount(src.sent),
+      time: toCount(src.time),
+    };
+  };
+
+  const serializeStats = () => JSON.stringify({
+    last,
+    statsByRoute: Object.fromEntries(statsByRoute),
+    lastByRoute: Object.fromEntries(lastByRoute),
+  }, null, 2) + '\n';
+
+  const loadStatsSync = () => {
+    if (!statsFile) return;
+    try {
+      const parsed = JSON.parse(readFileSync(statsFile, 'utf8'));
+      if (parsed?.statsByRoute && typeof parsed.statsByRoute === 'object') {
+        for (const [id, st] of Object.entries(parsed.statsByRoute)) {
+          if (VALID_PROVIDER_ID.test(id)) statsByRoute.set(id, sanitizeStats(st));
+        }
+      }
+      if (parsed?.lastByRoute && typeof parsed.lastByRoute === 'object') {
+        for (const [id, item] of Object.entries(parsed.lastByRoute)) {
+          const clean = sanitizeLast(item);
+          if (VALID_PROVIDER_ID.test(id) && clean) lastByRoute.set(id, clean);
+        }
+      }
+      const cleanLast = sanitizeLast(parsed?.last);
+      if (cleanLast) last = cleanLast;
+    } catch {}
+  };
+
+  const writeStatsNow = async () => {
+    if (!statsFile || statsWriting) return;
+    statsWriting = true;
+    try {
+      while (statsDirty) {
+        statsDirty = false;
+        const payload = serializeStats();
+        await mkdir(path.dirname(statsFile), { recursive: true });
+        const tmp = statsFile + '.' + randomUUID() + '.tmp';
+        try {
+          await writeFile(tmp, payload, { mode: 0o600 });
+          await rename(tmp, statsFile);
+        } catch (err) {
+          await rm(tmp, { force: true }).catch(() => {});
+          throw err;
+        }
+      }
+    } catch {} finally {
+      statsWriting = false;
+    }
+  };
+
+  const flushStatsSync = () => {
+    clearTimeout(statsTimer);
+    statsTimer = null;
+    if (!statsFile || !statsDirty) return;
+    statsDirty = false;
+    try {
+      mkdirSync(path.dirname(statsFile), { recursive: true });
+      const tmp = statsFile + '.' + randomUUID() + '.tmp';
+      writeFileSync(tmp, serializeStats(), { mode: 0o600 });
+      renameSync(tmp, statsFile);
+    } catch {}
+  };
+
+  const scheduleStatsWrite = () => {
+    if (!statsFile) return;
+    statsDirty = true;
+    if (statsTimer) return;
+    statsTimer = setTimeout(() => {
+      statsTimer = null;
+      writeStatsNow().catch(() => {});
+    }, 1000);
+    statsTimer.unref?.();
+  };
+
+  loadStatsSync();
   const handler = createRelayHandler({
     targets,
     plainRoutes,
@@ -622,11 +738,12 @@ export function relayController(directory, { onActivityChange, deps = {} } = {})
         stats.skipped += 1;
       }
       statsByRoute.set(event.id, stats);
+      scheduleStatsWrite();
     },
   });
 
   return {
-    async apply(target) {
+    async apply(target, { rebind = false, tolerateUnsupported = false } = {}) {
       return enqueueRouteOp(async () => {
         draining = false;
         const routes = await read();
@@ -639,7 +756,13 @@ export function relayController(directory, { onActivityChange, deps = {} } = {})
           if (target && !supported.length) throw new Error('没有支持压缩的 Responses 供应商。');
           desired = new Set(target ? supported.map(r => r.id) : []);
         } else {
-          desired = new Set(target);
+          const requested = new Set(target);
+          if (tolerateUnsupported) {
+            const supportedIds = new Set(routes.filter(r => r.supported).map(r => r.id));
+            desired = new Set([...requested].filter(id => supportedIds.has(id)));
+          } else {
+            desired = requested;
+          }
         }
 
         clearTimeout(scheduledStop);
@@ -658,7 +781,20 @@ export function relayController(directory, { onActivityChange, deps = {} } = {})
           }
         }
         const activeDesired = new Set([...desired].filter(id => !bypassedRoutes.has(id)));
-        await switchRoutes(read, activeDesired, update);
+        const alreadyAttached = rebind
+          ? routes.filter(r => r.attached && r.supported && activeDesired.has(r.id))
+          : [];
+        const switchRead = tolerateUnsupported
+          ? async () => (await read()).filter(r => r.supported)
+          : read;
+        await switchRoutes(switchRead, activeDesired, update);
+
+        // Reset Magpie's sticky failover pointer on already-attached routes when requested.
+        for (const r of alreadyAttached) {
+          plainRoutes.delete(r.id);
+          failuresByRoute.delete(r.id);
+          await rebindRoute(r).catch(() => {});
+        }
 
         for (const r of routes) {
           const wasOn = enabledIds.has(r.id);
@@ -671,7 +807,7 @@ export function relayController(directory, { onActivityChange, deps = {} } = {})
             }
           }
         }
-        if (desired.size === 0) last = null;
+        if (desired.size === 0 && !statsFile) last = null;
         enabledIds = desired;
         syncProbeTimer();
 
@@ -687,6 +823,42 @@ export function relayController(directory, { onActivityChange, deps = {} } = {})
         }
         return Array.from(enabledIds);
       });
+    },
+    async rebind(ids) {
+      return enqueueRouteOp(async () => {
+        draining = false;
+        const filter = Array.isArray(ids) ? new Set(ids) : null;
+        const routes = await read();
+        const targetsToRebind = routes.filter(r =>
+          r.supported &&
+          enabledIds.has(r.id) &&
+          !bypassedRoutes.has(r.id) &&
+          (!filter || filter.has(r.id)),
+        );
+        if (targetsToRebind.length > 0) {
+          for (const r of targetsToRebind) targets.set(r.id, r.base);
+          ensureServer();
+        }
+        for (const r of targetsToRebind) {
+          plainRoutes.delete(r.id);
+          failuresByRoute.delete(r.id);
+          if (r.attached) {
+            await rebindRoute(r);
+          } else {
+            await update(r, true);
+          }
+        }
+        return targetsToRebind.map(r => r.id);
+      });
+    },
+    async resetStats() {
+      statsByRoute.clear();
+      lastByRoute.clear();
+      last = null;
+      clearTimeout(statsTimer);
+      statsTimer = null;
+      statsDirty = Boolean(statsFile);
+      await writeStatsNow();
     },
     async status() {
       const summary = {
@@ -728,6 +900,7 @@ export function relayController(directory, { onActivityChange, deps = {} } = {})
     },
     drain() {
       draining = true;
+      flushStatsSync();
       clearTimeout(scheduledStop);
       scheduledStop = null;
       if (probeTimer) {

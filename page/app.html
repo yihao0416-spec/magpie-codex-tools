@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="magpie-page-token" content="__MAGPIE_PAGE_TOKEN__">
   <title>Codex 工具</title>
-  <link rel="stylesheet" href="app.css?v=0.7.6">
-  <script src="app.js?v=0.7.6" defer></script>
+  <link rel="stylesheet" href="app.css?v=0.7.8">
+  <script src="app.js?v=0.7.8" defer></script>
 </head>
 <body>
   <div class="shell">
@@ -110,8 +110,11 @@
         </div>
 
         <div class="section-head">
-          <h2>Responses 供应商</h2>
-          <span class="meta-text">小于 1 KiB 的请求自动跳过压缩</span>
+          <h2>Responses 供应商 <span class="meta-text">（小于 1 KiB 的请求自动跳过压缩）</span></h2>
+          <div class="session-actions">
+            <button type="button" id="compression-rebind" class="btn btn-ghost" title="重置 Magpie 故障粘滞状态，将流量重新切回本地压缩端口">重新接入</button>
+            <button type="button" id="compression-reset-stats" class="btn btn-ghost">清零统计</button>
+          </div>
         </div>
         <div class="group" id="providers" aria-live="polite">
           <div class="empty-row">正在读取供应商…</div>
