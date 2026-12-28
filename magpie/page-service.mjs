@@ -12,6 +12,9 @@ import { runCleanup, scanCleanup } from './cleanup.mjs';
 import { addTask, deleteTask, listProjects, openProjectFolder, updateTask, upsertProject } from './projects.mjs';
 import { createLauncher } from './launcher.mjs';
 import { createOverviewReader } from './overview.mjs';
+import { APPEARANCE_PRESETS, DEFAULT_APPEARANCE } from './appearance.mjs';
+import { createThemeStore } from './themes.mjs';
+import { getShortcutStatus, installShortcut, removeShortcut } from './shortcut.mjs';
 
 const DEFAULT_PORT = 43177;
 const SERVICE_NAME = 'magpie-codex-tools';
@@ -55,11 +58,29 @@ async function readJsonBody(request, maxBytes = 65536) {
   }
 }
 
-export function createPageServiceHandler({ controls, pageToken, ready = Promise.resolve(), trashDir, codexHome, projectsStorePath, launcher, dataDir, overviewReader }) {
+export function createPageServiceHandler({
+  controls,
+  pageToken,
+  ready = Promise.resolve(),
+  trashDir,
+  codexHome,
+  projectsStorePath,
+  launcher,
+  dataDir,
+  overviewReader,
+  themeStore,
+  shortcutOps,
+}) {
   let queue = ready;
   const checkAuth = request => Boolean(pageToken && request.headers.get('x-magpie-codex-tools') === pageToken);
+  const checkImageAuth = (request, url) => checkAuth(request) || Boolean(pageToken && url.searchParams.get('token') === pageToken);
   const home = () => resolveCodexHome(codexHome);
   const resolveDataDir = () => dataDir || (projectsStorePath ? path.dirname(projectsStorePath) : path.dirname(trashDir || process.cwd()));
+  const shortcuts = shortcutOps || {
+    status: () => getShortcutStatus(),
+    install: opts => installShortcut(opts),
+    remove: opts => removeShortcut(opts),
+  };
   const assetPayload = async () => {
     const dir = resolveDataDir();
     const [flags, wallpaperUrl, splashUrl] = await Promise.all([
@@ -69,14 +90,54 @@ export function createPageServiceHandler({ controls, pageToken, ready = Promise.
     ]);
     return { ...flags, wallpaperUrl, splashUrl };
   };
+  const applyLocalTheme = async (id, { keepAppearance = false } = {}) => {
+    if (!themeStore) throw Object.assign(new Error('主题服务未就绪。'), { status: 503 });
+    const theme = await themeStore.getLocal(id);
+    if (!theme) throw Object.assign(new Error('未找到指定的本地主题。'), { status: 404 });
+    const patch = {
+      activeThemeId: theme.id,
+      skinPaused: false,
+      wallpaperEnabled: true,
+      ...(keepAppearance ? {} : { appearance: theme.appearance }),
+    };
+    const config = await controls.updateEnhance(patch);
+    const themes = await themeStore.listLocal();
+    return { theme, themes, config, message: `已应用主题「${theme.name}」` };
+  };
+  const binaryImage = ({ data, mime }, cacheHeader = 'private, max-age=300') => new Response(data, {
+    status: 200,
+    headers: {
+      'content-type': mime,
+      'cache-control': cacheHeader,
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    },
+  });
 
   return async function handle(request) {
     const url = new URL(request.url);
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return json({ error: '无效地址。' }, 400);
     if (request.method === 'OPTIONS') return json({});
-    if (request.method === 'GET' && url.pathname === '/health') return json({ service: SERVICE_NAME, version: 6 });
+    if (request.method === 'GET' && url.pathname === '/health') return json({ service: SERVICE_NAME, version: 7 });
 
     if (url.pathname.startsWith('/api/')) {
+      const localCoverMatch = request.method === 'GET' ? /^\/api\/themes\/local\/([^/]+)\/cover$/.exec(url.pathname) : null;
+      const marketThumbMatch = request.method === 'GET' ? /^\/api\/themes\/market\/thumb\/([^/]+)$/.exec(url.pathname) : null;
+      if (localCoverMatch || marketThumbMatch) {
+        if (!checkImageAuth(request, url)) {
+          return json({ error: '服务已重新启动，正在重新连接。' }, 403);
+        }
+        if (!themeStore) return json({ error: '主题服务未就绪。' }, 503);
+        try {
+          if (localCoverMatch) {
+            return binaryImage(await themeStore.readLocalCover(decodeURIComponent(localCoverMatch[1])));
+          }
+          return binaryImage(await themeStore.fetchMarketThumbnail(decodeURIComponent(marketThumbMatch[1])), 'private, max-age=3600');
+        } catch (error) {
+          return json({ error: error.message || '读取主题预览图失败。' }, error.status || 404);
+        }
+      }
+
       if (!checkAuth(request)) {
         return json({ error: '服务已重新启动，正在重新连接。' }, 403);
       }
@@ -158,6 +219,147 @@ export function createPageServiceHandler({ controls, pageToken, ready = Promise.
           return json(await assetPayload());
         } catch (error) {
           return json({ error: error.message || '清除图片失败。' }, error.status || 400);
+        }
+      }
+
+      /* ---------- D1 & D2 DreamSkin themes, local library & pause ---------- */
+      if (url.pathname === '/api/themes/local' && request.method === 'GET') {
+        if (!themeStore) return json({ error: '主题服务未就绪。' }, 503);
+        try {
+          const [themes, cfg] = await Promise.all([
+            themeStore.listLocal(),
+            controls ? controls.state() : Promise.resolve({ enhance: {} }),
+          ]);
+          return json({
+            themes,
+            activeThemeId: cfg?.enhance?.activeThemeId || '',
+            skinPaused: cfg?.enhance?.skinPaused === true,
+            presets: APPEARANCE_PRESETS,
+            defaultAppearance: DEFAULT_APPEARANCE,
+          });
+        } catch (error) {
+          return json({ error: error.message || '读取本地主题失败。' }, error.status || 500);
+        }
+      }
+      if (url.pathname === '/api/themes/local/import' && request.method === 'POST') {
+        if (!themeStore) return json({ error: '主题服务未就绪。' }, 503);
+        try {
+          const data = await readJsonBody(request, 45 * 1024 * 1024);
+          if (typeof data?.base64 !== 'string' || !data.base64.trim()) {
+            return json({ error: '请提供有效的 ZIP 文件内容。' }, 400);
+          }
+          const zipBuf = Buffer.from(data.base64.replace(/\s+/g, ''), 'base64');
+          const res = await themeStore.importZipBuffer(zipBuf);
+          return json({ ...res, message: `已导入主题「${res.theme.name}」` });
+        } catch (error) {
+          return json({ error: error.message || '导入主题包失败。' }, error.status || 400);
+        }
+      }
+      if (url.pathname === '/api/themes/local/save-current' && request.method === 'POST') {
+        if (!themeStore) return json({ error: '主题服务未就绪。' }, 503);
+        try {
+          const data = await readJsonBody(request);
+          const cfg = controls ? await controls.state() : { enhance: {} };
+          let wallpaperDataUrl = await readAssetDataUrl(resolveDataDir(), 'wallpaper').catch(() => '');
+          let themeColors = {};
+          if (!wallpaperDataUrl && cfg?.enhance?.activeThemeId) {
+            const active = await themeStore.readActiveThemeRuntime(cfg.enhance.activeThemeId).catch(() => null);
+            wallpaperDataUrl = active?.backgroundDataUrl || '';
+            themeColors = active?.colors || {};
+          }
+          const res = await themeStore.saveCurrentAsTheme({
+            name: data?.name,
+            author: data?.author || '本地自定义',
+            wallpaperDataUrl,
+            appearance: data?.appearance || cfg?.enhance?.appearance,
+            colors: themeColors,
+          });
+          return json({ ...res, message: `已将当前外观另存为「${res.theme.name}」` });
+        } catch (error) {
+          return json({ error: error.message || '另存主题失败。' }, error.status || 400);
+        }
+      }
+      if (url.pathname === '/api/themes/local/apply' && request.method === 'POST') {
+        try {
+          const data = await readJsonBody(request);
+          return json(await applyLocalTheme(data?.id, { keepAppearance: data?.keepAppearance === true }));
+        } catch (error) {
+          return json({ error: error.message || '应用主题失败。' }, error.status || 400);
+        }
+      }
+      if (url.pathname === '/api/themes/local/delete' && request.method === 'POST') {
+        if (!themeStore) return json({ error: '主题服务未就绪。' }, 503);
+        try {
+          const data = await readJsonBody(request);
+          const id = data?.id;
+          const res = await themeStore.deleteLocal(id);
+          const cfg = controls ? await controls.state() : null;
+          let updatedConfig = cfg;
+          if (cfg?.enhance?.activeThemeId === id) {
+            updatedConfig = await controls.updateEnhance({ activeThemeId: '' });
+          }
+          return json({ ...res, config: updatedConfig, message: '已删除本地主题。' });
+        } catch (error) {
+          return json({ error: error.message || '删除主题失败。' }, error.status || 400);
+        }
+      }
+      if (url.pathname === '/api/themes/pause' && request.method === 'POST') {
+        try {
+          const data = await readJsonBody(request);
+          const paused = data?.paused === true;
+          const config = await controls.updateEnhance({ skinPaused: paused });
+          return json({ config, paused, message: paused ? '已恢复 Codex 官方外观（配置已保留）' : '已恢复自定义皮肤外观' });
+        } catch (error) {
+          return json({ error: error.message || '切换外观状态失败。' }, error.status || 400);
+        }
+      }
+      if (url.pathname === '/api/themes/market' && request.method === 'GET') {
+        if (!themeStore) return json({ error: '主题服务未就绪。' }, 503);
+        try {
+          return json(await themeStore.listMarket({
+            sort: url.searchParams.get('sort') || 'popular',
+            offset: Number(url.searchParams.get('offset') || 0),
+            q: url.searchParams.get('q') || '',
+          }));
+        } catch (error) {
+          return json({ error: error.message || '读取 DreamSkin 市场失败。' }, error.status || 502);
+        }
+      }
+      if (url.pathname === '/api/themes/market/download' && request.method === 'POST') {
+        if (!themeStore) return json({ error: '主题服务未就绪。' }, 503);
+        try {
+          const data = await readJsonBody(request);
+          const downloaded = await themeStore.downloadMarketTheme(data?.id);
+          if (data?.apply === true) {
+            const applied = await applyLocalTheme(downloaded.theme.id);
+            return json({ ...downloaded, ...applied, message: `已下载并应用「${downloaded.theme.name}」` });
+          }
+          return json(downloaded);
+        } catch (error) {
+          return json({ error: error.message || '下载社区主题失败。' }, error.status || 502);
+        }
+      }
+
+      /* ---------- D6 Windows enhanced launch shortcuts ---------- */
+      if (url.pathname === '/api/shortcut' && request.method === 'GET') {
+        try { return json(await shortcuts.status()); }
+        catch (error) { return json({ error: error.message || '读取快捷方式状态失败。' }, 500); }
+      }
+      if (url.pathname === '/api/shortcut/install' && request.method === 'POST') {
+        try {
+          const data = await readJsonBody(request).catch(() => ({}));
+          const userDataDir = launcher?.defaultUserDataDir || path.join(resolveDataDir(), 'codex-cdp-profile');
+          return json(await shortcuts.install({ target: data?.target || 'both', userDataDir, port: 9229 }));
+        } catch (error) {
+          return json({ error: error.message || '创建增强启动快捷方式失败。' }, error.status || 400);
+        }
+      }
+      if (url.pathname === '/api/shortcut/remove' && request.method === 'POST') {
+        try {
+          const data = await readJsonBody(request).catch(() => ({}));
+          return json(await shortcuts.remove({ target: data?.target || 'both' }));
+        } catch (error) {
+          return json({ error: error.message || '移除快捷方式失败。' }, error.status || 400);
         }
       }
 
@@ -349,10 +551,12 @@ export async function startPageService(input, options = {}) {
   const overviewReader = createOverviewReader({
     getRelayStatus: () => relay.status(),
   });
+  const themeStore = createThemeStore({ dataDir });
   launcher = createLauncher({
     dataDir,
     trashDir,
     projectsStorePath,
+    themeStore,
     getSettings: () => readSettings(settingsFile),
     getRelayInFlight: () => relay.getInFlight(),
     getLastCompleted: ids => relay.getLastCompleted(ids),
@@ -378,6 +582,7 @@ export async function startPageService(input, options = {}) {
     dataDir,
     launcher,
     overviewReader,
+    themeStore,
     ready: new Promise(resolve => { ready = resolve; }),
   });
   const start = () => {

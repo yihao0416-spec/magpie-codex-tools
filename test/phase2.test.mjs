@@ -446,9 +446,13 @@ test('page-service authenticates and serves Phase 2 routes end-to-end', async t 
     Object.keys(enh.enhance).sort(),
     [
       'accent',
+      'activeThemeId',
+      'appearance',
+      'appearancePreset',
       'autoInject',
       'customCss',
       'requestStatus',
+      'skinPaused',
       'splashDurationMs',
       'splashEnabled',
       'theme',

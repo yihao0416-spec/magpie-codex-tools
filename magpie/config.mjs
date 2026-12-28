@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isPresetId, normalizeAppearance } from './appearance.mjs';
 
 export const VALID_PROVIDER_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 
@@ -60,6 +61,12 @@ function normalizeProviderSettings(value) {
 
 export const VALID_THEMES = ['default', 'oled', 'warm', 'soft-light', 'high-contrast'];
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const THEME_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+function cleanThemeId(value) {
+  const s = typeof value === 'string' ? value.trim() : '';
+  return THEME_ID_RE.test(s) ? s : '';
+}
 
 function clampNum(value, min, max, fallback) {
   const num = Number(value);
@@ -95,6 +102,10 @@ function normalizeEnhance(value) {
     welcomeSubtitle: cleanStr(src.welcomeSubtitle, 160),
     splashEnabled: src.splashEnabled === true,
     splashDurationMs: clampInt(src.splashDurationMs, 400, 4000, 1200),
+    skinPaused: src.skinPaused === true,
+    activeThemeId: cleanThemeId(src.activeThemeId),
+    appearancePreset: isPresetId(src.appearancePreset) ? src.appearancePreset : '',
+    appearance: normalizeAppearance(src.appearance),
   };
 }
 

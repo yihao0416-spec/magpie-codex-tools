@@ -56,10 +56,15 @@
       welcomeSubtitle: '',
       splashEnabled: false,
       splashDurationMs: 1200,
+      skinPaused: false,
+      activeThemeId: '',
+      appearancePreset: '',
+      appearance: null,
     },
     assets: {
       wallpaperUrl: '',
       splashUrl: '',
+      activeTheme: null,
     },
     activity: null,
     stats: null,
@@ -170,9 +175,15 @@
   }
 
   function isDarkTheme() {
-    const theme = state.enhance?.theme;
-    if (theme === 'soft-light') return false;
-    if (theme === 'oled' || theme === 'warm' || theme === 'high-contrast') return true;
+    const e = state.enhance || {};
+    if (!e.skinPaused) {
+      const shell = e.appearance?.shell;
+      if (shell === 'light') return false;
+      if (shell === 'dark') return true;
+      const theme = e.theme;
+      if (theme === 'soft-light') return false;
+      if (theme === 'oled' || theme === 'warm' || theme === 'high-contrast') return true;
+    }
     try {
       if (!document.getElementById('codex-tools-wallpaper')) {
         const probe = document.querySelector('main') || document.body;
@@ -192,6 +203,73 @@
     } catch {}
     if (cachedBaseDark !== null) return cachedBaseDark;
     return window.matchMedia?.('(prefers-color-scheme: light)').matches !== true;
+  }
+
+  function hexToRgbTriplet(hex, fallback = '13 21 36') {
+    const s = String(hex || '').trim();
+    const m = /^#([0-9a-fA-F]{6})$/.exec(s);
+    if (!m) return fallback;
+    const n = parseInt(m[1], 16);
+    return `${(n >> 16) & 255} ${(n >> 8) & 255} ${n & 255}`;
+  }
+
+  function transparencyToAlpha(val, fallback = 45) {
+    const n = Number(val);
+    const pct = Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : fallback;
+    return (1 - pct / 100).toFixed(3);
+  }
+
+  function setDsPart(node, part) {
+    if (!node || typeof node.setAttribute !== 'function' || isCodexToolsNode(node)) return;
+    if (node.getAttribute('data-ds-part') !== part) node.setAttribute('data-ds-part', part);
+  }
+
+  function clearDsParts() {
+    document.documentElement?.removeAttribute?.('data-codex-skin');
+    try {
+      document.querySelectorAll('[data-ds-part]').forEach(node => {
+        if (!isCodexToolsNode(node)) node.removeAttribute('data-ds-part');
+      });
+    } catch {}
+  }
+
+  function tagDreamSkinParts() {
+    const e = state.enhance || {};
+    if (e.skinPaused) {
+      clearDsParts();
+      return;
+    }
+    const query = sel => {
+      try { return [...document.querySelectorAll(sel)]; }
+      catch { return []; }
+    };
+    setDsPart(document.documentElement, 'root');
+    for (const el of query('aside.app-shell-left-panel, aside')) {
+      setDsPart(el, 'sidebar');
+    }
+    for (const el of query('main')) {
+      setDsPart(el, 'main');
+    }
+    for (const el of query('header')) {
+      setDsPart(el, 'header');
+    }
+    const card = getComposerCard();
+    if (card) setDsPart(card, 'composer');
+    for (const el of query('.thread-scroll-container')) {
+      setDsPart(el, 'thread');
+    }
+    for (const el of query('[data-message-author-role], [data-local-conversation-user-anchor], [data-local-conversation-final-assistant]')) {
+      setDsPart(el, 'message');
+    }
+    for (const el of query('[role="dialog"]')) {
+      setDsPart(el, 'dialog');
+    }
+    for (const el of query('[role="menu"], [data-radix-popper-content-wrapper]')) {
+      setDsPart(el, 'popover');
+    }
+    for (const el of query('[role="main"]')) {
+      setDsPart(el, 'home');
+    }
   }
 
   function ensureStyle(id, css) {
@@ -399,33 +477,134 @@
 
   function applyTheme() {
     const e = state.enhance || {};
-    const accent = /^#[0-9a-fA-F]{6}$/.test(e.accent || '') ? e.accent : '';
-    const presetCss = THEMES[e.theme] || '';
-    const hasWallpaper = Boolean(e.wallpaperEnabled && state.assets?.wallpaperUrl);
+    const paused = e.skinPaused === true;
+    const ap = e.appearance && typeof e.appearance === 'object' ? e.appearance : {};
+    const st = ap.surfaceTransparency && typeof ap.surfaceTransparency === 'object' ? ap.surfaceTransparency : {};
+    const themeColors = state.assets?.activeTheme?.colors && typeof state.assets.activeTheme.colors === 'object'
+      ? state.assets.activeTheme.colors
+      : {};
+    const rawAccent = paused ? '' : (
+      /^#[0-9a-fA-F]{6}$/.test(ap.accentColor || '') ? ap.accentColor
+        : (/^#[0-9a-fA-F]{6}$/.test(e.accent || '') ? e.accent : '')
+    );
+    const presetCss = paused ? '' : (THEMES[e.theme] || '');
+    const hasWallpaper = !paused && Boolean(
+      (state.assets?.activeTheme && state.assets?.wallpaperUrl) ||
+      (e.wallpaperEnabled && state.assets?.wallpaperUrl)
+    );
+    const skinActive = !paused && Boolean(
+      hasWallpaper ||
+      state.assets?.activeTheme ||
+      e.appearancePreset ||
+      (e.theme && e.theme !== 'default') ||
+      rawAccent ||
+      e.customCss
+    );
     const dark = isCodexThemeDark();
+
+    if (skinActive) {
+      document.documentElement?.setAttribute?.('data-codex-skin', 'active');
+    } else {
+      document.documentElement?.removeAttribute?.('data-codex-skin');
+    }
+
+    const composerRgb = hexToRgbTriplet(ap.composerColor, dark ? '13 21 36' : '248 249 252');
+    const menuRgb = hexToRgbTriplet(ap.menuColor, dark ? '13 21 36' : '255 255 255');
+    const overlayRgb = hexToRgbTriplet(ap.overlayColor, dark ? '0 0 0' : '255 255 255');
+    const sidebarAlpha = transparencyToAlpha(st.sidebar, 75);
+    const messageAlpha = transparencyToAlpha(st.message, 100);
+    const messageFocusAlpha = transparencyToAlpha(st.messageFocused, 92);
+    const composerAlpha = transparencyToAlpha(st.composer, 45);
+    const composerFocusAlpha = transparencyToAlpha(st.composerFocused, 35);
+    const menuAlpha = transparencyToAlpha(ap.menuTransparency, 45);
+    const composerBlur = Math.max(0, Math.min(60, Math.round(Number(ap.composerBlur ?? 14))));
+    const menuBlur = Math.max(0, Math.min(60, Math.round(Number(ap.menuBlur ?? 14))));
+    const borderAlpha = (Math.max(0, Math.min(100, Number(ap.borderOpacity ?? 35))) / 100).toFixed(3);
+    const textColor = /^#[0-9a-fA-F]{6}$/.test(ap.textColor || '') ? ap.textColor : '';
+    const mutedColor = /^#[0-9a-fA-F]{6}$/.test(ap.mutedColor || '') ? ap.mutedColor : '';
+    const caretColor = /^#[0-9a-fA-F]{6}$/.test(ap.caretColor || '') ? ap.caretColor : rawAccent;
+    const focusX = Math.max(0, Math.min(100, Math.round(Number(ap.imageFocusX ?? 50))));
+    const focusY = Math.max(0, Math.min(100, Math.round(Number(ap.imageFocusY ?? 50))));
+    const zoom = (Math.max(100, Math.min(200, Math.round(Number(ap.imageZoom ?? 100)))) / 100).toFixed(2);
+    const overlayOpacity = (Math.max(0, Math.min(100, Number(ap.overlayOpacity ?? 45))) / 100).toFixed(3);
+    const borderLine = dark ? `rgba(255,255,255,${borderAlpha})` : `rgba(0,0,0,${borderAlpha})`;
+
+    const dsVars = skinActive ? `
+      html[data-codex-skin="active"] {
+        --ds-theme-color-background: ${themeColors.background || (dark ? '#0f1117' : '#f7f7fa')};
+        --ds-theme-color-panel: ${themeColors.panel || `rgb(${composerRgb} / ${composerAlpha})`};
+        --ds-theme-color-panel-alt: ${themeColors.panelAlt || `rgb(${menuRgb} / ${menuAlpha})`};
+        --ds-theme-color-accent: ${rawAccent || themeColors.accent || '#67dce7'};
+        --ds-theme-color-accent-alt: ${themeColors.accentAlt || rawAccent || '#4f8cff'};
+        --ds-theme-color-secondary: ${themeColors.secondary || '#94a3b8'};
+        --ds-theme-color-highlight: ${themeColors.highlight || rawAccent || '#67dce7'};
+        --ds-theme-color-text: ${textColor || themeColors.text || (dark ? '#f4f4f8' : '#18181b')};
+        --ds-theme-color-muted: ${mutedColor || themeColors.muted || (dark ? '#c5cbd7' : '#64748b')};
+        --ds-theme-color-line: ${themeColors.line || borderLine};
+        --ds-theme-surface-opacity: ${composerAlpha};
+        --ds-theme-surface-blur: ${composerBlur}px;
+        --ds-theme-surface-border-alpha: ${borderAlpha};
+        --ds-theme-image-focus-x: ${focusX}%;
+        --ds-theme-image-focus-y: ${focusY}%;
+        --ds-theme-image-zoom: ${zoom};
+        --ds-theme-image-dim: ${overlayOpacity};
+      }
+    ` : '';
+
+    const glassCss = hasWallpaper ? `
+      #root { position: relative; z-index: 1; background: transparent !important; }
+      body, main, [class*="app-shell"], [class*="bg-surface"] { background-color: transparent !important; }
+      html[data-codex-skin="active"] [data-ds-part="sidebar"]:not([id^="codex-tools-"]) {
+        background-color: rgb(${overlayRgb} / ${sidebarAlpha}) !important;
+        border-right-color: ${borderLine} !important;
+      }
+      html[data-codex-skin="active"] [data-ds-part="header"]:not([id^="codex-tools-"]) {
+        background-color: transparent !important;
+        border-bottom-color: ${borderLine} !important;
+      }
+      html[data-codex-skin="active"] [data-ds-part="composer"]:not([id^="codex-tools-"]) {
+        background-color: rgb(${composerRgb} / ${composerAlpha}) !important;
+        backdrop-filter: blur(${composerBlur}px) saturate(110%) !important;
+        border-color: ${borderLine} !important;
+      }
+      html[data-codex-skin="active"] [data-ds-part="composer"]:not([id^="codex-tools-"]):focus-within {
+        background-color: rgb(${composerRgb} / ${composerFocusAlpha}) !important;
+      }
+      html[data-codex-skin="active"] [data-ds-part="message"]:not([id^="codex-tools-"]) {
+        background-color: ${Number(st.message ?? 100) >= 100 ? 'transparent' : `rgb(${composerRgb} / ${messageAlpha})`} !important;
+      }
+      html[data-codex-skin="active"] [data-ds-part="message"]:not([id^="codex-tools-"]):is(:hover, :focus-within) {
+        background-color: ${Number(st.messageFocused ?? 92) >= 100 ? 'transparent' : `rgb(${composerRgb} / ${messageFocusAlpha})`} !important;
+      }
+      html[data-codex-skin="active"] :is([data-ds-part="popover"], [data-ds-part="dialog"]):not([id^="codex-tools-"]) {
+        background-color: rgb(${menuRgb} / ${menuAlpha}) !important;
+        backdrop-filter: blur(${menuBlur}px) !important;
+        border-color: ${borderLine} !important;
+      }
+      ${textColor ? `html[data-codex-skin="active"] :is(body, [data-ds-part="sidebar"], [data-ds-part="main"], [data-ds-part="composer"]):not([id^="codex-tools-"]) { color: ${textColor}; }` : ''}
+      ${mutedColor ? `html[data-codex-skin="active"] :is(time[datetime], .text-secondary, .text-tertiary):not([id^="codex-tools-"]) { color: ${mutedColor}; }` : ''}
+      ${caretColor ? `html[data-codex-skin="active"] [data-ds-part="composer"] :is(textarea, input, [contenteditable="true"]) { caret-color: ${caretColor} !important; }` : ''}
+    ` : '';
+
     const css = `
-      ${accent ? `:root { --ct-accent: ${accent}; }` : ''}
+      ${rawAccent ? `:root { --ct-accent: ${rawAccent}; }` : ''}
+      ${dsVars}
       ${presetCss}
-      ${hasWallpaper ? `
-        #root { position: relative; z-index: 1; background: transparent !important; }
-        body, main, [class*="app-shell"], [class*="bg-surface"] { background-color: transparent !important; }
-        aside, nav, [class*="sidebar-foreground"], header {
-          background-color: ${dark ? 'rgba(14,14,18,0.62)' : 'rgba(248,248,250,0.68)'} !important;
-          backdrop-filter: blur(10px);
-        }
-        [class*="ComposerLayoutRoot"], [class*="ComposerSurface"] {
-          backdrop-filter: blur(12px);
-        }
-      ` : ''}
+      ${glassCss}
       #codex-tools-wallpaper {
         position: fixed;
         inset: -24px;
         z-index: 0;
         pointer-events: none;
         background-size: cover;
-        background-position: center;
         background-repeat: no-repeat;
         transition: opacity 0.25s ease;
+      }
+      #codex-tools-wallpaper-scrim {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        pointer-events: none;
       }
       #codex-tools-status {
         display: flex;
@@ -855,7 +1034,9 @@
       }
     `;
     ensureStyle('codex-tools-theme', css);
-    ensureStyle('codex-tools-custom-css', typeof e.customCss === 'string' ? e.customCss.slice(0, 8192) : '');
+    const safeCss = paused ? '' : String(state.assets?.activeTheme?.safeCssCompiled || '');
+    ensureStyle('codex-tools-dreamskin-css', safeCss);
+    ensureStyle('codex-tools-custom-css', !paused && typeof e.customCss === 'string' ? e.customCss.slice(0, 8192) : '');
   }
 
   function isCodexThemeDark() {
@@ -876,10 +1057,14 @@
 
   function renderWallpaper() {
     const e = state.enhance || {};
+    const ap = e.appearance && typeof e.appearance === 'object' ? e.appearance : {};
     const url = state.assets?.wallpaperUrl || '';
+    const active = !e.skinPaused && Boolean(url && (e.wallpaperEnabled || state.assets?.activeTheme));
     const existing = document.getElementById('codex-tools-wallpaper');
-    if (!e.wallpaperEnabled || !url) {
+    const existingScrim = document.getElementById('codex-tools-wallpaper-scrim');
+    if (!active) {
       if (existing) existing.remove();
+      if (existingScrim) existingScrim.remove();
       return;
     }
     let layer = existing;
@@ -888,11 +1073,36 @@
       layer.id = 'codex-tools-wallpaper';
       document.body.prepend(layer);
     }
-    const opacity = Math.max(0.05, Math.min(0.85, Number(e.wallpaperOpacity) || 0.26));
+    const opacity = state.assets?.activeTheme
+      ? 1
+      : Math.max(0.05, Math.min(0.85, Number(e.wallpaperOpacity) || 0.26));
     const blur = Math.max(0, Math.min(24, Number(e.wallpaperBlur) || 0));
+    const focusX = Math.max(0, Math.min(100, Math.round(Number(ap.imageFocusX ?? 50))));
+    const focusY = Math.max(0, Math.min(100, Math.round(Number(ap.imageFocusY ?? 50))));
+    const zoom = (Math.max(100, Math.min(200, Math.round(Number(ap.imageZoom ?? 100)))) / 100).toFixed(2);
     layer.style.backgroundImage = `url("${url.replace(/"/g, '%22')}")`;
+    layer.style.backgroundPosition = `${focusX}% ${focusY}%`;
+    layer.style.transformOrigin = `${focusX}% ${focusY}%`;
+    layer.style.transform = `scale(${zoom})`;
     layer.style.opacity = String(opacity);
     layer.style.filter = blur > 0 ? `blur(${blur}px)` : 'none';
+
+    let scrim = existingScrim;
+    if (!scrim) {
+      scrim = document.createElement('div');
+      scrim.id = 'codex-tools-wallpaper-scrim';
+      layer.after ? layer.after(scrim) : document.body.prepend(scrim);
+    }
+    const ovRgb = hexToRgbTriplet(ap.overlayColor, isDarkTheme() ? '0 0 0' : '255 255 255');
+    const ovAlpha = (Math.max(0, Math.min(100, Number(ap.overlayOpacity ?? 45))) / 100).toFixed(3);
+    const safeArea = ap.safeArea;
+    if (safeArea === 'left') {
+      scrim.style.background = `linear-gradient(90deg, rgb(${ovRgb} / 0.58) 0%, rgb(${ovRgb} / 0.22) 52%, transparent 100%), rgb(${ovRgb} / ${ovAlpha})`;
+    } else if (safeArea === 'right') {
+      scrim.style.background = `linear-gradient(270deg, rgb(${ovRgb} / 0.58) 0%, rgb(${ovRgb} / 0.22) 52%, transparent 100%), rgb(${ovRgb} / ${ovAlpha})`;
+    } else {
+      scrim.style.background = `rgb(${ovRgb} / ${ovAlpha})`;
+    }
   }
 
   function maybeShowSplash() {
@@ -1648,6 +1858,7 @@
 
   function refreshDom() {
     syncContext();
+    tagDreamSkinParts();
     renderWallpaper();
     renderWelcomeBanner();
     renderRequestStatus();
@@ -1748,8 +1959,10 @@
     navigator.windowControlsOverlay?.removeEventListener?.('geometrychange', onGlobalResize);
     for (const id of [
       'codex-tools-theme',
+      'codex-tools-dreamskin-css',
       'codex-tools-custom-css',
       'codex-tools-wallpaper',
+      'codex-tools-wallpaper-scrim',
       'codex-tools-welcome',
       'codex-tools-splash',
       'codex-tools-status',
@@ -1761,6 +1974,7 @@
     ]) {
       document.getElementById(id)?.remove();
     }
+    clearDsParts();
     cleanupLegacyArtifacts();
     window.__codexToolsInstalled = false;
   };

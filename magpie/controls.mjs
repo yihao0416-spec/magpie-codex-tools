@@ -1,5 +1,6 @@
 import { readSettings, writeSettings, VALID_PROVIDER_ID } from './config.mjs';
 import { relayController } from './relay.mjs';
+import { validateUserCustomCss } from './safe-css.mjs';
 
 export const switches = ['compression', 'usage', 'cache', 'context', 'metrics', 'hotkey'];
 
@@ -138,10 +139,30 @@ export function createControls(directory, path, relay = relayController(director
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       throw new Error('无效的增强配置。');
     }
+    if (patch.customCss !== undefined) {
+      const check = validateUserCustomCss(patch.customCss);
+      if (!check.ok) throw new Error(check.error);
+    }
     const previous = await readSettings(path);
+    const mergedAppearance = patch.appearance && typeof patch.appearance === 'object' && !Array.isArray(patch.appearance)
+      ? {
+          ...previous.enhance.appearance,
+          ...patch.appearance,
+          surfaceTransparency: {
+            ...previous.enhance.appearance.surfaceTransparency,
+            ...(patch.appearance.surfaceTransparency && typeof patch.appearance.surfaceTransparency === 'object' && !Array.isArray(patch.appearance.surfaceTransparency)
+              ? patch.appearance.surfaceTransparency
+              : {}),
+          },
+        }
+      : previous.enhance.appearance;
     const next = {
       ...previous,
-      enhance: { ...previous.enhance, ...patch },
+      enhance: {
+        ...previous.enhance,
+        ...patch,
+        appearance: mergedAppearance,
+      },
     };
     try { await writeSettings(path, next); }
     catch { throw new Error('设置保存失败，请检查插件数据目录。'); }

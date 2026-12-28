@@ -126,6 +126,7 @@ export function createLauncher({
   getLastBreakdown,
   getOverview,
   onToggleUsage,
+  themeStore = null,
   deps = {},
 } = {}) {
   void trashDir;
@@ -179,13 +180,31 @@ export function createLauncher({
   }
 
   async function buildAssets(enhance) {
-    const wallpaperUrl = enhance?.wallpaperEnabled
-      ? await readAssetDataUrl(dataDir, 'wallpaper').catch(() => '')
-      : '';
     const splashUrl = (enhance?.welcomeEnabled || enhance?.splashEnabled)
       ? await readAssetDataUrl(dataDir, 'splash').catch(() => '')
       : '';
-    return { wallpaperUrl, splashUrl };
+    if (enhance?.skinPaused === true) {
+      return { wallpaperUrl: '', splashUrl, activeTheme: null };
+    }
+    let activeTheme = null;
+    if (enhance?.activeThemeId && themeStore && typeof themeStore.readActiveThemeRuntime === 'function') {
+      activeTheme = await themeStore.readActiveThemeRuntime(enhance.activeThemeId).catch(() => null);
+    }
+    const wallpaperUrl = activeTheme?.backgroundDataUrl
+      ? activeTheme.backgroundDataUrl
+      : (enhance?.wallpaperEnabled ? await readAssetDataUrl(dataDir, 'wallpaper').catch(() => '') : '');
+    return {
+      wallpaperUrl,
+      splashUrl,
+      activeTheme: activeTheme
+        ? {
+            id: activeTheme.id,
+            name: activeTheme.name,
+            safeCssCompiled: activeTheme.safeCssCompiled || '',
+            colors: activeTheme.colors || {},
+          }
+        : null,
+    };
   }
 
   function getStatsReader(instanceId) {
@@ -682,6 +701,7 @@ export function createLauncher({
     pushStatsToAll,
     pushOverviewToAll,
     hasConnectedBridge,
+    defaultUserDataDir,
     startWatcher,
     stopWatcher,
     tickWatcher,
